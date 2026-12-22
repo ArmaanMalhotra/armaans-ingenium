@@ -1,0 +1,11 @@
+{
+  "name": "Armaan's Ingenium",
+  "short_name": "Ingenium",
+  "description": "Procedures, live test runs and I&T records for hardware teams",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

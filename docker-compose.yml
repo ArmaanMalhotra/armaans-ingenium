@@ -1,0 +1,38 @@
+# Team deployment: app + PostgreSQL + daily database backups.
+#   POSTGRES_PASSWORD=... docker compose up -d
+# then open http://<host>:3000 and create the admin account.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://ingenium:${POSTGRES_PASSWORD:-change-me}@db:5432/ingenium
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      BANNER_TEXT: ${BANNER_TEXT:-}
+      # SEED_DEMO: "true"       # load example data into an empty database
+      # SIM_TELEMETRY: "true"   # publish simulated flatsat telemetry
+    volumes: ["appdata:/data"]
+    depends_on: [db]
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ingenium
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ingenium
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes: ["./backups:/backups"]
+    entrypoint:
+      - /bin/sh
+      - -c
+      - while true; do pg_dump -h db -U ingenium ingenium | gzip > /backups/ingenium-$$(date +%Y%m%d-%H%M).sql.gz; find /backups -name '*.sql.gz' -mtime +14 -delete; sleep 86400; done
+    depends_on: [db]
+volumes:
+  appdata:
+  pgdata:

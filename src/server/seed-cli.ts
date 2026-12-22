@@ -1,0 +1,13 @@
+// `npm run seed`: put demo data into the configured database.
+import path from 'node:path';
+import { config } from './config.ts';
+import { openPglite, type Db } from './db.ts';
+import { openPostgres } from './db-pg.ts';
+import { nodePlatform } from './platform-node.ts';
+import { setPlatform } from './platform.ts';
+import { seedDemo } from './seed.ts';
+
+setPlatform(nodePlatform);
+const db: Db = config.databaseUrl ? await openPostgres(config.databaseUrl) : await openPglite(path.resolve(config.dataDir, 'db'));
+await seedDemo(db);
+await db.close();

@@ -1,0 +1,14 @@
+Armaan's Ingenium
+Copyright 2026 Armaan Malhotra and contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project was inspired by Open Ingenium, developed at the Jet Propulsion
+Laboratory, California Institute of Technology, and released under the Apache
+License, Version 2.0 (https://github.com/nasa-jpl/open-ingenium). Armaan's
+Ingenium is an independent implementation; it is not affiliated with or endorsed
+by JPL, Caltech, NASA, or Epsilon3.
+
+Third-party components (see package.json) are used under their own licenses,
+including PGlite (Apache-2.0 / PostgreSQL License), Hono (MIT), React (MIT),
+pdfmake (MIT), Tailwind CSS (MIT), Zod (MIT) and @noble/hashes (MIT).

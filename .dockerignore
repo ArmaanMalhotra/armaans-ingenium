@@ -1,0 +1,6 @@
+node_modules
+dist
+data
+.git
+e2e-shots
+research

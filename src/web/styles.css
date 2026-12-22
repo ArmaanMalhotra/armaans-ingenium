@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html { -webkit-tap-highlight-color: transparent; }
+body { @apply bg-slate-50 text-slate-900 antialiased; }
+
+/* Markdown inside procedure steps */
+.prose-step p { margin: 0.35rem 0; }
+.prose-step ul { list-style: disc; padding-left: 1.25rem; margin: 0.35rem 0; }
+.prose-step ol { list-style: decimal; padding-left: 1.25rem; margin: 0.35rem 0; }
+.prose-step strong { font-weight: 600; color: rgb(15 23 42); }
+.prose-step code { background: rgb(241 245 249); padding: 0 0.25rem; border-radius: 0.25rem; font-size: 0.85em; }
+.prose-step a { color: rgb(79 70 229); text-decoration: underline; }
