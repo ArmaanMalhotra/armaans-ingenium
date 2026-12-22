@@ -1,64 +1,20 @@
-# Research Report: an open-source procedure-execution tool for hardware teams
+# Procedure execution for hardware teams
 
-*Prepared 21 December 2026. No app code has been written. This report summarises seven detailed research files in this folder; each makes the claims below with inline source links. Where this report states something without a link, the detail and citation are in the file named in that section's heading.*
+The central design problem is preserving the exact procedure a team ran, including changes made on the bench. [The run engine](../src/shared/run.ts) rebuilds a run from an approved snapshot and its event log. The [pilot guide](../docs/PILOT.md) outlines a side-by-side evaluation with an existing process.
+
+## Design research, 21 December 2026
+
+These notes record the original options, trade-offs and sources. Some proposals changed during implementation. See the [project README](../README.md) for current behaviour.
 
 | File | Covers |
 |---|---|
-| [`01_open_ingenium.md`](01_open_ingenium.md) | Hands-on audit of all 17 Open Ingenium repos, including what happened when I tried to run it |
+| [`01_open_ingenium.md`](01_open_ingenium.md) | Hands-on audit of all 17 Open Ingenium repos, including local deployment tests |
 | [`02_epsilon3.md`](02_epsilon3.md) | Epsilon3: company, features, pricing, customers, reviews, how it's built |
 | [`03_landscape.md`](03_landscape.md) | NASA, ESA/DLR, commercial MES and generic tools, with a 20-tool comparison table |
 | [`04_open_source_attempts.md`](04_open_source_attempts.md) | Other open-source / AI-built attempts and reusable components |
 | [`05_stack_options.md`](05_stack_options.md) | Tech stack, real-time/offline design, audit trail, hosting costs, data model |
 | [`06_trust_standards.md`](06_trust_standards.md) | AS9100/IA9100, NASA, CubeSat 101, FDA Part 11, ALCOA+, redline practice, checklists |
 | [`08_cosmos_and_legal.md`](08_cosmos_and_legal.md) | OpenC3 COSMOS integration and licence; naming, licence choice, credit, export control |
-
----
-
-## TL;DR
-
-1. **Build fresh. Don't fork the Open Ingenium app.** Borrow its ideas, vocabulary and COSMOS code, with credit.
-   - **What JPL published:** the *whole* Ingenium application went public between July 2025 and December 2026, flight-proven on Psyche and Europa Clipper. But it's the wrong base for us:
-     - **Heavy:** ~20 Docker containers, two servers, seven databases.
-     - **Outdated:** written in Vue 2, a framework that has had no support since 2023.
-     - **Not entirely free:** it depends on a **paid, proprietary text editor (Froala)**.
-     - **Built for JPL's set-up:** a single test conductor driving JPL's own ground software.
-     - **Missing what we need most:** no approval workflow, no per-step named sign-offs or QA witness, no audit trail, no offline mode.
-   - **What I ran:** I installed and ran its backend test suites (all ~4,370 unit tests across seven services passed) and built the web UI. The login page loads, but the full system needs Docker, which this Mac doesn't have.
-   - **What it's still worth:** its redline design and 21,000-word user guide are the best free requirements document in this field.
-2. **The market gap is real.** Epsilon3 Basic is confirmed at **$100/user/month, minimum 10 seats = $12,000/year**, with no API, no SSO and no education discount. Every other serious option is either agency-internal (NASA, ESA, DLR), quote-only commercial software built for factory lines, or a generic checklist tool with no limits, redlines or trustworthy record. Nothing open-source covers authoring → approved versions → signed, limit-checked runs → redlines → as-run PDF.
-   - **Closest open-source effort:** **procnote**, a new, Claude-assisted, MIT/Apache tool from a University of Tokyo space lab. It gets the as-run event log right but has no approvals, sign-off roles, redline fold-back or PDF, and it's pre-1.0 with one maintainer. It's worth studying, and its maintainer is worth contacting.
-   - **AI-built "Epsilon3 clones":** the ones found are unlicensed demos and can't be forked.
-3. **"Trustworthy" is concrete, and achievable in a v1.** NASA's CubeSat 101 asks for **"signed, as-run test procedures… along with pictures of the as-run test setup"** and **"all steps time stamped."** AS9100/IA9100 auditors want, for every step:
-   - who did it, and when;
-   - what was measured against which limit;
-   - every change recorded along with who authorised it;
-   - no silent edits afterwards.
-   We meet that with:
-   - one account per person;
-   - signatures that show name, time and meaning;
-   - approved versions that can't be edited;
-   - an append-only, hash-chained event log;
-   - a two-person rule for redlines;
-   - a PDF that shows all of the above.
-4. **Recommended stack:**
-   - **Language:** TypeScript everywhere.
-   - **App:** React web app that works on tablets, plus a small Node server.
-   - **Data:** PostgreSQL.
-   - **Deployment:** one `docker compose up`, on a lab computer or a $6–15/month server.
-   - **Bad Wi-Fi:** best answered by a server *on the lab network*, plus a small offline queue for sign-offs and photos.
-   - **Running cost:** roughly **$0–20/month**, plus ~$12/year for a domain.
-5. **COSMOS changed its licence in 2026, and it matters.**
-   - **What changed:** COSMOS 7 is no longer AGPL open source. It's under the "OpenC3 Builder's License", which forbids using it "to develop, offer, or support a competing product". I checked this in the licence file.
-   - **What we should do:** talk to COSMOS *only* over its network API with our own client, never bundle its code, and **ask OpenC3 in writing** before building the integration.
-6. **Legal basics:**
-   - **Name:** pick a new name. Not "Epsilon3", not "Ingenium".
-   - **Licence:** Apache-2.0.
-   - **Credit:** credit JPL/Caltech in a NOTICE file (exact text in §9).
-   - **Hosting and export control:** make self-hosting the default because teams' own procedures and test data may be export-controlled. Don't run a public hosted service in v1.
-7. **Timeline:** about **4–5 months of part-time vibecoding (10–15 hrs/week)** to a version PULSE-A can pilot alongside paper, and ~6 months to one they'd trust on a real campaign. COSMOS telemetry would add ~2 months after that.
-   - **The hard part is not writing the code.** It is *verifying* that AI-written code records things correctly, and making a run faster than paper for a technician in gloves.
-
----
 
 ## 1. Open Ingenium (JPL/Caltech) → [`01_open_ingenium.md`](01_open_ingenium.md)
 
@@ -155,7 +111,7 @@
 | OpenMES, eLabFTW, SENAITE | AGPL / GPL | Shop-floor MES and lab notebooks. eLabFTW's tamper-evidence (RFC 3161 timestamps, Ed25519 signatures, locking) is the best design model | Ideas only |
 | Yamcs (AGPL), Open MCT (Apache), SPELL (GPL) | — | Mission-control automation and telemetry display, not manual signed procedures | Integrate (Yamcs/Open MCT) later; don't fork |
 | AudacySpace "quantum" | MIT | 2018–22 electronic procedures for space ops; AngularJS/MongoDB; abandoned | Ideas only (Excel template import) |
-| **AI-built ("vibecoded") Epsilon3-style apps** (five found, e.g. demos and portfolio pieces) | **No licence** (all rights reserved) | Demos. One shows a classic bug: a step's status advances with no saved audit record | **No, legally.** Lesson: the audit record and the state change must be saved together or not at all |
+| **Epsilon3-style prototypes** (five found, e.g. demos and portfolio pieces) | **No licence** (all rights reserved) | Demos. One shows a classic bug: a step's status advances with no saved audit record | **No, legally.** Lesson: the audit record and the state change must be saved together or not at all |
 | InvenTree | MIT | Parts, serial numbers, builds, per-item test results | Integrate later for serial-number traceability |
 
 **Reusable building blocks (permissive):**
@@ -331,9 +287,8 @@ Goal: PULSE-A can write, approve and run real I&T procedures *in parallel with p
 
 | Need | What | Cost |
 |---|---|---|
-| Code hosting and CI | GitHub (you're logged in as yourself), a new **GitHub organisation** for the project, GitHub Actions | Free for public repos |
+| Code hosting and CI | GitHub and GitHub Actions | Free for public repos |
 | Local development | Docker Desktop (free for personal/education/small business) or OrbStack; Node (already installed via nvm) | Free |
-| AI coding | Your existing Claude subscription | Existing |
 | Domain | e.g. `<name>.dev` / `.org` | ~$11–15/year |
 | Pilot server for PULSE-A | A spare laptop or used mini-PC on the lab network (**recommended**), **or** a university VM, **or** a VPS (Hetzner/DigitalOcean) | $0, or ~$6–15/month |
 | Public demo instance (fake data only) | Small VPS | ~$6/month (optional) |
@@ -425,49 +380,6 @@ Goal: PULSE-A can write, approve and run real I&T procedures *in parallel with p
 **What about forking procnote?** It's permissively licensed and its execution core (event-sourced as-run log, offline recording, limits) matches our direction better than Ingenium's. But it is v0.0.5 with one maintainer and unstable formats. It is a Rust desktop app plus a separate Node collaboration server. And it lacks the same trust features we'd have to build anyway (approvals, sign-off roles, redline fold-back, PDF, login). Building on a fast-moving one-person codebase in a language that's harder to steer is riskier than starting clean in TypeScript. **Recommendation: study it closely, borrow ideas (Markdown/YAML templates that work well in git, its event-log compatibility rules), and email its maintainer.** A shared format or a joint project could serve both teams.
 
 Change the recommendation to "fork Open Ingenium" only if your target users turn out to be JPL-like: large teams whose core need is automated, telemetry-driven steps against an AMPCS-style ground system.
-
----
-
-## Realistic timeline (part-time vibecoding, ~10–15 hrs/week)
-
-**Assumptions:**
-- You steer Claude Code and test every feature yourself in the browser.
-- One PULSE-A member gives ~1–2 hrs/week of feedback and technical review.
-- No major scope creep.
-- Add 30–50% if weeks are thinner than planned.
-
-| Phase | Weeks | Outcome |
-|---|---|---|
-| **0. Set-up and decisions** | 1–2 | Name chosen, GitHub org, Docker installed. Pick one real PULSE-A procedure to pilot. Get the integrator's report template. Export-office email sent. Data model and screen sketches agreed |
-| **1. Walking skeleton** | 3–8 | Log in; write a procedure (sections, steps, measured values with limits, sign-offs, photos); save versions; run it on a tablet with live updates; basic PDF. *Usable for dry runs with fake data* |
-| **2. Trust features** | 9–14 | Approval workflow with e-signatures; frozen released versions; hash-chained event log; redlines with two-person approval and fold-back into the next draft; out-of-limit dispositions; hold points; Wi-Fi-drop queue; backups; full PDF report; end-to-end test suite |
-| **3. Pilot in parallel with paper** | 15–20 | Install on a lab machine; PULSE-A runs 2–3 real procedures in both systems; fix everything they hit; a technical reviewer audits the record-keeping code |
-| **4. "Trusted for a real campaign"** | ~21–26 | Paper retired for the procedures where the team agrees; v1.0 tagged; public repo, docs and demo |
-| **5. COSMOS (v2)** | +8 | OpenC3 confirmation, API client, telemetry-check and command steps, tested against a COSMOS demo instance |
-
-**Bottom line:** roughly **5 months to a pilot and ~6 months to v1.0**, then COSMOS. If PULSE-A's I&T campaign starts sooner, scope phase 2 down rather than skipping the parallel-with-paper pilot.
-
----
-
-## Decisions only you can make
-
-1. **Approve "build fresh, borrow from Open Ingenium"** rather than forking.
-2. **Project name**, after the free availability check in §9.
-3. **Licence:** Apache-2.0 (recommended) or AGPL-3.0, depending on whether you care more about adoption or about blocking closed hosted forks.
-4. **Clean-room status:** has anyone on the team, including you, accepted Epsilon3's terms (trial, employer, demo)? If so, they shouldn't draw on that access for design.
-5. **PULSE-A details:**
-   - who the champion and technical reviewer are;
-   - which procedure to pilot first;
-   - when their I&T campaign actually starts (this sets the deadline);
-   - who their launch integrator is, and what report format it wants.
-6. **Pilot hosting:** a lab machine (recommended), a university VM, or a cloud VPS, and who the admin is.
-7. **University relationship:** is this a personal project, a PULSE-A project or a UChicago project? This affects IP ownership, the copyright line and the export-office conversation.
-8. **Outreach:** whether to contact
-   - (a) the Open Ingenium maintainers at JPL — recommended: yes, a friendly heads-up and an offer to share back;
-   - (b) the procnote maintainer (University of Tokyo) — recommended: yes, possible collaboration or a shared format;
-   - (c) OpenC3 about the licence — recommended: yes, before COSMOS work.
-9. **Long-term ambition:** pure community open source, or eventually a hosted or paid support offering? This affects licence choice and export-control planning now.
-10. **Scope trade-offs for v1:** whether tablet camera capture and the Wi-Fi-drop queue are v1 (recommended) or can slip; whether Word import should move into v1 to speed adoption.
 
 ---
 

@@ -1,8 +1,14 @@
-# Armaan's Ingenium
+# Armaan’s Ingenium
 
-**Open-source procedure authoring and live test execution for small satellite and hardware teams** — an alternative to Epsilon3-style tools, inspired by JPL's Open Ingenium.
+Hardware teams need a record of what actually happened on the test bench. Ingenium connects the approved procedure to the measurements, deviations and signatures from each run. Inspired by JPL’s Open Ingenium.
 
-**▶ Live demo: https://armaanmalhotra.github.io/armaans-ingenium/** — the whole app, PostgreSQL database included, runs inside your browser. Pick a demo account (password `ingenium-demo`) and try it. Open the **Guide** page in the app for a 5-minute walkthrough.
+**[Try a live test](https://armaanmalhotra.github.io/armaans-ingenium/#/runs)** · [Sample run report (PDF)](docs/sample-report.pdf) · [Pilot guide](docs/PILOT.md)
+
+1. Choose **Try as operator**. The demo runs a local PostgreSQL database in your browser using PGlite.
+2. Open the in-progress **Flatsat comms** run. Use **Capture** to record a simulated instrument reading.
+3. Choose **Simulate a teammate** to watch another operator work, or select **Closed** and open **RUN-0001** for a completed example with corrections and QA review.
+
+The demo uses fictional hardware. All sample roles use `ingenium-demo` for re-authentication. Keep real lab data in a private deployment.
 
 ![Dashboard](docs/dashboard.png)
 
@@ -100,6 +106,6 @@ Research behind the design — Open Ingenium, Epsilon3, standards, COSMOS licens
 
 ## Status and caveats
 
-This is an early release built quickly for a first team. It is not validated for regulated (e.g. 21 CFR Part 11 / AS9100) use. Demo procedures and values are invented examples, not flight data. Do not put export-controlled data in the public demo: it stays in your browser, but the demo has no access control beyond your device.
+This is an early release for pilot testing. It is not validated for regulated (e.g. 21 CFR Part 11 / AS9100) use. Demo procedures and values are invented examples, not flight data. Do not put export-controlled data in the public demo: it stays in your browser, but the demo has no access control beyond your device.
 
 Licensed under Apache-2.0. See [NOTICE](NOTICE) for credits.
