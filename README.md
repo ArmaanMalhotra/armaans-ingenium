@@ -11,6 +11,7 @@
 | | |
 |---|---|
 | **Write procedures** | Sections and steps in Markdown, with cautions/warnings, typed inputs (numbers with limits and units, checkboxes, choices with an expected answer, photos), sign-off roles, hold points and hazardous-step flags. Inputs can be bound to a live telemetry/instrument channel. |
+| **Import what you already have** | Paste a procedure from a Google Doc or Word file as a plain outline (`## Section`, `### Step`, `- Measure: 3V3 rail = 3.135..3.465 V`, `- Check: …`, `- Photo: …`, `- Sign: operator, qa`). You get a live preview, then a structured draft to refine. |
 | **Version control and approval** | Draft → in review → released → superseded. Release needs two signatures (Approver + QA), each with the password re-entered; the submitter can't approve their own work. Every version is diffed against the one before it, by stable step key. |
 | **Run live, together** | Tablet-first run screen. Everyone sees values, photos and signatures appear in real time, plus who's looking at which step. Hold points block later steps. Sign-offs are ordered and made by different people. QA signatures and closing the run need the password again. "Sign as…" lets a second person sign on a shared tablet. |
 | **Limits, deviations, corrections** | Values turn PASS/FAIL as you type. An out-of-limit value blocks sign-off until it's re-measured or QA/the Test Conductor records a deviation with a disposition. Corrections need a reason, and the original value stays in the record. |

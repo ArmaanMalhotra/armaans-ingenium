@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api.ts';
+import { ImportDialog } from './procedure/ImportDialog.tsx';
 import { hasRole, useUser } from '../session.tsx';
 import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, Modal, PageHeader, StatusBadge, Table, Textarea, fmtAgo, fmtTime, tdCls } from '../ui.tsx';
 
@@ -21,6 +22,7 @@ export function Procedures() {
   const user = useUser();
   const [q, setQ] = useState('');
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(false);
   const list = useQuery({ queryKey: ['procedures'], queryFn: () => api.get<ProcedureListItem[]>('/api/procedures') });
 
   const rows = useMemo(() => {
@@ -35,12 +37,16 @@ export function Procedures() {
         subtitle="Controlled, versioned test and integration procedures. Only released versions can be run for the record."
         actions={
           hasRole(user, 'author') && (
-            <Button variant="primary" onClick={() => setCreating(true)}>
-              + New procedure
-            </Button>
+            <>
+              <Button onClick={() => setImporting(true)}>Import from text</Button>
+              <Button variant="primary" onClick={() => setCreating(true)}>
+                + New procedure
+              </Button>
+            </>
           )
         }
       />
+      {importing && <ImportDialog open onClose={() => setImporting(false)} />}
       <Card padded={false}>
         <div className="border-b border-slate-100 p-3">
           <Input placeholder="Search by number, title or description…" value={q} onChange={(e) => setQ(e.target.value)} className="max-w-md" />

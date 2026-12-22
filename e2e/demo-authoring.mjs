@@ -115,6 +115,21 @@ await step('conductor starts a run from the procedure page', async () => {
   await shot('a9-new-run');
 });
 
+await step('author imports a procedure from text', async () => {
+  await loginAs('Priya Author', 'Priya');
+  await page.goto(base + '#/procedures');
+  await page.getByRole('button', { name: 'Import from text' }).click();
+  const dlg = page.getByRole('dialog');
+  await dlg.getByText('Load an example').click();
+  await dlg.getByPlaceholder('e.g. PRC-ADCS-004').fill('PRC-ADCS-004');
+  await page.waitForTimeout(500);
+  await shot('a10-import');
+  await dlg.getByRole('button', { name: 'Create draft' }).click();
+  await page.waitForURL(/#\/versions\//, { timeout: 15_000 });
+  await page.getByText('Spin-up to 3000 rpm').first().waitFor({ timeout: 10_000 });
+  await shot('a11-imported-draft');
+});
+
 console.log(errors.length ? 'ERRORS:\n' + [...new Set(errors)].slice(0, 20).join('\n') : 'no page errors');
 console.log(failed ? `${failed} step(s) failed` : 'all steps passed');
 await browser.close();

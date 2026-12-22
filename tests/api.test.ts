@@ -59,8 +59,9 @@ describe('seeded demo', () => {
   it('has two released procedures and a verified completed run', async () => {
     const tc = await login('conductor@example.org');
     const procs = (await tc.get('/api/procedures')).body;
-    expect(procs.map((p: any) => p.number)).toEqual(['EX-COM-003', 'EX-DEP-002', 'EX-EPS-001']);
-    expect(procs.every((p: any) => p.released?.versionNo === 1)).toBe(true);
+    expect(procs.map((p: any) => p.number)).toEqual(['EX-COM-003', 'EX-DEP-002', 'EX-EPS-001', 'EX-TVAC-004']);
+    expect(procs.filter((p: any) => p.number !== 'EX-TVAC-004').every((p: any) => p.released?.versionNo === 1)).toBe(true);
+    expect(procs.find((p: any) => p.number === 'EX-TVAC-004').working.status).toBe('in_review');
     const runs = (await tc.get('/api/runs')).body;
     const done = runs.find((r: any) => r.status === 'completed');
     expect(done.result).toBe('pass');

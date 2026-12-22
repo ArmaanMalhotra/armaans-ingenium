@@ -7,6 +7,8 @@ import { uuid } from './crypto.ts';
 import type { Db } from './db.ts';
 import { COMMS_TEST, DEPLOY_TEST, EPS_TEST } from './demo-content.ts';
 import { demoPng } from './png.ts';
+import { TVAC_MARKDOWN } from './demo-tvac.ts';
+import { importMarkdown } from '../shared/import.ts';
 import * as U from './units.ts';
 import { audit } from './integrity.ts';
 import * as P from './procedures.ts';
@@ -249,6 +251,19 @@ export async function seedDemo(db: Db, opts: { quiet?: boolean; progress?: (msg:
   await val(r3, op, 'com-config', 'atten', 'true');
   await val(r3, op, 'com-config', 'bridge', 'true');
   await sign(r3, op, 'com-config', 'op');
+
+  // ---- a TVAC checkout imported from plain text, waiting for review
+  {
+    const imported = importMarkdown(TVAC_MARKDOWN);
+    if (!imported.content) throw new Error('TVAC example failed to import: ' + imported.errors.join('; '));
+    const { draftVersionId } = await P.createProcedure(db, users.author, {
+      number: 'EX-TVAC-004',
+      title: imported.title ?? 'Thermal Vacuum Functional Checkout (example)',
+      description: 'Example thermal-vacuum checkout, imported from a plain-text outline. Measurements bind to chamber and spacecraft telemetry. Invented values — not flight data.',
+    });
+    await P.saveContent(db, users.author, draftVersionId, imported.content);
+    await P.submitForReview(db, users.author, draftVersionId, 'First issue for the EM thermal-vacuum campaign.');
+  }
 
   // ---- next revision of the EPS test in work: the RUN-0001 redline is carried into it
   progress('Starting the next procedure revision…');
