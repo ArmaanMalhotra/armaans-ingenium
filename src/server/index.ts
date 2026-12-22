@@ -13,6 +13,7 @@ import { seedDemo } from './seed.ts';
 import { startSimulator } from './simulator.ts';
 
 setPlatform(nodePlatform);
+fs.mkdirSync(path.resolve(config.dataDir), { recursive: true });
 const db: Db = config.databaseUrl ? await openPostgres(config.databaseUrl) : await openPglite(pgliteDir());
 if (config.seedDemo) await seedDemo(db, { quiet: false });
 if (process.env.SIM_TELEMETRY === 'true') startSimulator();

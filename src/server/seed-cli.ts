@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 // `npm run seed`: put demo data into the configured database.
 import path from 'node:path';
 import { config } from './config.ts';
@@ -8,6 +9,7 @@ import { setPlatform } from './platform.ts';
 import { seedDemo } from './seed.ts';
 
 setPlatform(nodePlatform);
+fs.mkdirSync(path.resolve(config.dataDir), { recursive: true });
 const db: Db = config.databaseUrl ? await openPostgres(config.databaseUrl) : await openPglite(path.resolve(config.dataDir, 'db'));
 await seedDemo(db);
 await db.close();
