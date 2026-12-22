@@ -20,7 +20,9 @@
     "e2e": "playwright test",
     "check": "npm run typecheck && npm test",
     "build:demo": "VITE_DEMO=1 vite build",
-    "dev:demo": "VITE_DEMO=1 vite --port 5174"
+    "dev:demo": "VITE_DEMO=1 vite --port 5174",
+    "serve": "vite build && node src/server/index.ts",
+    "serve:demo-data": "vite build && SEED_DEMO=true SIM_TELEMETRY=true node src/server/index.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.4",

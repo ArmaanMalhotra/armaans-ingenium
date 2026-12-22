@@ -22,6 +22,20 @@
 | **Reports** | A professional as-run PDF (approvals, equipment, every value with limits and corrections, photos, deviations, signatures with how each was authenticated, redlines, full event log, integrity fingerprint) and a CSV of values. |
 | **Works offline** | If a tablet drops off Wi-Fi, actions are queued on the device and sent safely when it reconnects; resending can't record anything twice. |
 
+## Use it with your team today (one laptop, lab Wi-Fi)
+
+1. Install Node 22.18 or newer on any laptop that stays in the lab.
+2. Clone and start the app:
+   ```bash
+   git clone https://github.com/ArmaanMalhotra/armaans-ingenium && cd armaans-ingenium
+   npm ci && npm run serve
+   ```
+3. Find the laptop's address (`ipconfig getifaddr en0` on a Mac).
+4. Everyone on the same network opens `http://<that-address>:3000` on a tablet, phone or laptop.
+5. The first person creates the admin account, then adds the team under **Admin → Users**.
+
+Everything is stored in `./data` on that laptop. Back up that folder. To explore with example data first, run `npm run serve:demo-data` instead.
+
 ## Run it for your team
 
 ```bash

@@ -78,8 +78,8 @@ export function Guide() {
               sign the step. The forward-power step is hazardous and needs the Test Conductor too.
             </li>
             <li>
-              Open the same run in a second window as <b>operator2@</b> or <b>conductor@</b> (on a real server, use another device): you see each other's presence and changes
-              instantly.
+              Press <b>👥 Simulate a teammate</b> on the run: Sam Operator joins, appears on the step he's working, and his values, photos and signatures land on your screen live. On a
+              real server, just open the run on two devices as different people.
             </li>
             <li>
               Type a value outside its limits: it turns red and the step can't be signed until <b>qa@</b> records a deviation with a disposition.
