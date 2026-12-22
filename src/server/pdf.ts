@@ -204,7 +204,10 @@ export async function buildRunPdf(db: Db, data: RunData, integrity: VerifyResult
             body: [
               [th('Run'), td(`${runId}${run.title !== `${run.procedureNumber} ${run.procedureTitle}` ? ' — ' + run.title : ''}`)],
               [th('Procedure version'), td(`Version ${run.versionNo}${run.dryRun ? ' (DRY RUN — not for record)' : ''}`)],
-              [th('Unit / serial under test'), td(run.unitSerial || '—', { bold: true })],
+              [th('Unit / serial under test'), td(`${run.unitSerial || '—'}${run.unitName ? ' — ' + run.unitName : ''}${run.unitPartNumber ? ' (P/N ' + run.unitPartNumber + ')' : ''}`, { bold: true })],
+              ...(run.retestOf
+                ? [[th('Retest for'), td(`AR-${String(run.retestAnomalyNumber).padStart(4, '0')}: ${run.retestAnomalyTitle ?? ''}`)] as TableCell[]]
+                : []),
               [th('Started'), td(`${utc(run.startedAt)} by ${run.startedByName}`)],
               [th('Ended'), td(state.ended ? `${utc(state.ended.at)} by ${state.ended.name}` : '—')],
               [th('Procedure content hash'), td(run.contentHash, { fontSize: 6.5 })],

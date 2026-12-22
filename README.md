@@ -19,7 +19,7 @@
 | **Hardware and anomalies** | Serial-numbered units in an assembly tree (spacecraft → subsystem → part), with an append-only configuration history. Runs link to units. Anomaly reports move open → investigating → dispositioned → closed, with root cause and corrective action. A retest, rework or repair disposition can't close until a linked retest run passes. |
 | **Instruments and telemetry** | Scripts, serial bridges, SCPI instruments or a COSMOS poller publish channels to `POST /api/telemetry`. Operators capture the live value into a bound input with one tap, or a script records it straight into the run (`POST /api/runs/:id/measurements`). The value is attributed to that instrument in the record. See [`clients/python`](clients/python). |
 | **A record you can trust** | Each run is an append-only event log, hash-chained with SHA-256 starting from the approved procedure's fingerprint. Database triggers refuse edits and deletes, and there's a separate hash-chained audit log. One click verifies the chain. |
-| **Reports** | A professional as-run PDF (approvals, equipment, every value with limits and corrections, photos, deviations, signatures with how each was authenticated, redlines, full event log, integrity fingerprint) and a CSV of values. |
+| **Reports** | A professional as-run PDF ([sample](docs/sample-report.pdf)) (approvals, equipment, every value with limits and corrections, photos, deviations, signatures with how each was authenticated, redlines, full event log, integrity fingerprint) and a CSV of values. |
 | **Works offline** | If a tablet drops off Wi-Fi, actions are queued on the device and sent safely when it reconnects; resending can't record anything twice. |
 
 ## Use it with your team today (one laptop, lab Wi-Fi)
