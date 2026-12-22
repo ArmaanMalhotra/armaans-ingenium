@@ -471,7 +471,7 @@ export function StepCard({
         </span>
         <div className="min-w-0 flex-1">
           <h3 className="font-semibold text-slate-900">
-            <span className="mr-1.5 font-mono text-xs text-slate-400">{st.number}</span>
+            {st.status === 'complete' && <span className="mr-1.5 font-mono text-xs text-slate-400">{st.number}</span>}
             {s.title}
           </h3>
           <div className="mt-1 flex flex-wrap gap-1.5">

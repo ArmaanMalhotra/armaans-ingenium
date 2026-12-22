@@ -36,6 +36,8 @@
 
 Everything is stored in `./data` on that laptop. Back up that folder. To explore with example data first, run `npm run serve:demo-data` instead.
 
+Planning a trial? See [docs/PILOT.md](docs/PILOT.md) for a one-week pilot plan.
+
 ## Run it for your team
 
 ```bash
