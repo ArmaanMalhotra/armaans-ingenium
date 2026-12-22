@@ -113,3 +113,99 @@ export async function resetDemo() {
   lockRelease?.();
   location.reload();
 }
+
+// ---------------------------------------------------------------------------
+// "Simulate a teammate": a second person (Sam Operator) joins the run and works
+// the next open steps, so a single visitor can watch real-time collaboration.
+// ---------------------------------------------------------------------------
+let simulating = false;
+export async function simulateTeammate(runId: string, onDone?: (msg: string) => void) {
+  if (simulating) return;
+  simulating = true;
+  const w = window as any;
+  const db = w.__ingenium.db;
+  const hub = w.__ingenium.hub;
+  const [{ rowToUser }, R, { projectRun, checkAction, currentValue }, { current }, { demoPng }] = await Promise.all([
+    import('../../server/auth.ts'),
+    import('../../server/runs.ts'),
+    import('../../shared/run.ts'),
+    import('../../server/telemetry.ts'),
+    import('../../server/png.ts'),
+  ]);
+  const [row] = await db.query(`SELECT * FROM users WHERE email = 'operator2@example.org'`);
+  const sam = rowToUser(row);
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let n = 0;
+  const act = (action: any) => R.submitAction(db, sam, runId, { clientEventId: `sim-${Date.now()}-${n++}`, deviceTime: new Date().toISOString(), action });
+  let msg = 'Sam finished.';
+  try {
+    for (let worked = 0; worked < 3; worked++) {
+      const data = await R.getRun(db, runId);
+      const state = projectRun(data.content, data.events);
+      if (state.status !== 'in_progress') {
+        msg = 'The run is not in progress.';
+        break;
+      }
+      const st = state.steps.find((s: any) => !s.deleted && (s.status === 'pending' || s.status === 'in_progress'));
+      if (!st) {
+        msg = 'No open steps left.';
+        break;
+      }
+      hub.setPresence(runId, { userId: sam.id, name: sam.name, stepKey: st.key, at: Date.now() });
+      await wait(1500);
+      if (!Object.keys(st.attempt.signatures).length) {
+        for (const f of st.step.inputs) {
+          if (f.type === 'photo') {
+            if (st.attempt.attachments.some((a: any) => a.inputKey === f.key)) continue;
+            const file = new File([demoPng(240, 160, 40 + n * 20) as BlobPart], `${f.key}.png`, { type: 'image/png' });
+            const a = await R.saveAttachment(db, sam, file);
+            await act({ type: 'attachment_added', stepKey: st.key, inputKey: f.key, attachmentId: a.id, filename: a.filename, mime: a.mime, size: a.size });
+            await wait(1200);
+            continue;
+          }
+          if (currentValue(st.attempt, f.key)) continue;
+          let value = '';
+          let source: any;
+          const live = f.channel ? current(f.channel) : undefined;
+          if (f.type === 'number') {
+            if (live && typeof live.value === 'number') {
+              value = String(live.value);
+              source = { kind: 'telemetry', name: live.source, channel: f.channel };
+            } else if (f.nominal !== undefined) value = String(f.nominal);
+            else if (f.min !== undefined && f.max !== undefined) value = String(Number(((f.min + f.max) / 2).toPrecision(4)));
+            else if (f.min !== undefined) value = String(f.min);
+            else if (f.max !== undefined) value = String(f.max);
+            else value = '1';
+          } else if (f.type === 'checkbox') value = 'true';
+          else if (f.type === 'select') value = f.expected ?? f.options?.[0] ?? '';
+          else value = 'OK';
+          await act({ type: 'value_recorded', stepKey: st.key, inputKey: f.key, value, ...(source ? { source } : {}) });
+          await wait(1100);
+        }
+      }
+      // sign the first open slot if Sam may; otherwise leave it for the visitor
+      const after = projectRun(data.content, (await R.getRun(db, runId)).events);
+      const st2 = after.byKey.get(st.key)!;
+      const slot = st2.step.signoffs.find((s: any) => !st2.attempt.signatures[s.key]);
+      if (!slot) continue;
+      const why = checkAction(after, { type: 'step_signed', stepKey: st.key, slotKey: slot.key }, sam);
+      if (why) {
+        msg = `Sam filled in step ${st2.number} but can't sign it: ${why}`;
+        break;
+      }
+      await act({ type: 'step_signed', stepKey: st.key, slotKey: slot.key });
+      await wait(1500);
+      const done = projectRun(data.content, (await R.getRun(db, runId)).events).byKey.get(st.key)!;
+      if (done.status !== 'complete') {
+        msg = `Sam signed step ${done.number}; it now needs a ${done.step.signoffs.find((s: any) => !done.attempt.signatures[s.key])?.role === 'qa' ? 'QA' : 'second'} signature from someone else.`;
+        break;
+      }
+    }
+  } catch (e) {
+    msg = `Sam stopped: ${(e as Error).message}`;
+  } finally {
+    simulating = false;
+    setTimeout(() => hub.removePresence(runId, sam.id), 4000);
+    onDone?.(msg);
+  }
+}

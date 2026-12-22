@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { api, newId, openBlob } from '../api.ts';
-import { hasRole, useUser } from '../session.tsx';
+import { hasRole, useSession, useUser } from '../session.tsx';
 import { checkAction, type RedlineState, type StepState } from '../../shared/run.ts';
 import { describeLimits } from '../../shared/limits.ts';
 import { newKey, type Step } from '../../shared/schema.ts';
@@ -12,6 +12,8 @@ import { useRun } from './run/useRun.ts';
 export function RunPage() {
   const { id = '' } = useParams();
   const user = useUser();
+  const { config } = useSession();
+  const [simBusy, setSimBusy] = useState(false);
   const nav = useNavigate();
   const R = useRun(id, user);
   const { run, state, content } = R;
@@ -39,7 +41,7 @@ export function RunPage() {
   }, [R.error, R]);
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 4000);
+    const t = setTimeout(() => setToast(null), 9000);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -103,6 +105,23 @@ export function RunPage() {
                 <Avatar key={p.userId} name={p.name} />
               ))}
             </div>
+          )}
+          {config.browserDemo && !closed && (
+            <Button
+              size="sm"
+              variant="primary"
+              busy={simBusy}
+              title="A second demo user (Sam Operator) joins and works the next steps, so you can watch live collaboration"
+              onClick={async () => {
+                setSimBusy(true);
+                setToast('Sam Operator is joining the run…');
+                const { simulateTeammate } = await import('../demo/boot.ts');
+                await simulateTeammate(run.id, (m) => setToast(m));
+                setSimBusy(false);
+              }}
+            >
+              👥 Simulate a teammate
+            </Button>
           )}
           <Button size="sm" onClick={() => openBlob(`/api/runs/${run.id}/report.pdf`).catch(R.setError)}>
             📄 Report PDF
