@@ -11,6 +11,10 @@ export const config = {
   databaseUrl: env.DATABASE_URL ?? '',
   /** Set to "true" when served over HTTPS so session cookies are marked Secure. */
   cookieSecure: env.COOKIE_SECURE === 'true',
+  /** The lab's time zone, e.g. America/Los_Angeles. Calibration due dates end at midnight there. Empty = the server's own. */
+  timeZone: env.TIME_ZONE ?? '',
+  /** A TrueType font file for PDFs, for scripts the built-in font lacks (Chinese, Japanese, Korean, Arabic, Hebrew, Hindi). */
+  pdfFont: env.PDF_FONT ?? '',
   sessionDays: Number(env.SESSION_DAYS ?? 7),
   maxUploadBytes: Number(env.MAX_UPLOAD_MB ?? 25) * 1024 * 1024,
   /** Hours between automatic backups (embedded database mode). 0 disables. */
@@ -19,6 +23,10 @@ export const config = {
   appName: env.APP_NAME ?? "Armaan's Ingenium",
   /** Text shown in a banner on every page, e.g. an export-control notice. */
   bannerText: env.BANNER_TEXT ?? '',
+  /** Where to post short notices, e.g. a Slack incoming webhook. Empty = off. */
+  webhookUrl: env.WEBHOOK_URL ?? '',
+  /** Address people open the app at, used for links in those notices. */
+  publicUrl: env.PUBLIC_URL ?? '',
   /** Built web app to serve (production). */
   webDir: env.WEB_DIR ?? 'dist/web',
   /** Seed demo data into an empty database at startup. */

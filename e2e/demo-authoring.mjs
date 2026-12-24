@@ -109,16 +109,15 @@ await step('conductor starts a run from the procedure page', async () => {
   await dlg.waitFor();
   await shot('a8-start-dialog');
   await dlg.getByRole('button', { name: /Start/ }).last().click();
-  await page.getByText('Mount and fixture').first().waitFor({ timeout: 15_000 }).catch(() => {});
-  await page.waitForTimeout(1500);
-  if (!/#\/runs\//.test(page.url())) throw new Error('did not navigate to run: ' + page.url());
+  await page.waitForURL(/#\/runs\//, { timeout: 15_000 });
+  await page.locator('article').first().waitFor();
   await shot('a9-new-run');
 });
 
 await step('author imports a procedure from text', async () => {
   await loginAs('Priya Author', 'Priya');
   await page.goto(base + '#/procedures');
-  await page.getByRole('button', { name: 'Import from text' }).click();
+  await page.getByRole('button', { name: 'Import', exact: true }).click();
   const dlg = page.getByRole('dialog');
   await dlg.getByText('Load an example').click();
   await dlg.getByPlaceholder('e.g. PRC-ADCS-004').fill('PRC-ADCS-004');

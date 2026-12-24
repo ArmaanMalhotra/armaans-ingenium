@@ -1,10 +1,14 @@
 import { useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '../api.ts';
+import { api, openBlob } from '../api.ts';
 import { useUser } from '../session.tsx';
-import { Badge, Button, Card, Empty, ErrorText, Field, Loading, Modal, PageHeader, Select, StatusBadge, Table, Textarea, cx, fmtTime, runCode, tdCls } from '../ui.tsx';
+import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, Modal, PageHeader, Select, StatusBadge, Table, Textarea, cx, fmtTime, runCode, tdCls } from '../ui.tsx';
 import { KIND_LABELS, STATUS_LABELS, UNIT_STATUSES, UnitFormModal, canEditUnits, type Unit } from './Units.tsx';
+import { HardwareLog } from './HardwareLog.tsx';
+import { Siblings, UnitTrends } from './UnitTrends.tsx';
+import { sendFile } from '../files.ts';
+import { PHASE_LABELS } from '../../shared/run.ts';
 import { NewAnomalyModal, canOpenAnomaly } from './Anomalies.tsx';
 
 interface HistoryEvent {
@@ -26,6 +30,8 @@ export function UnitDetail() {
   const [installOpen, setInstallOpen] = useState(false);
   const [anomalyOpen, setAnomalyOpen] = useState(false);
   const [note, setNote] = useState('');
+  const [packing, setPacking] = useState(false);
+  const [packErr, setPackErr] = useState<unknown>(null);
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ['unit'] });
@@ -45,7 +51,10 @@ export function UnitDetail() {
 
   if (data.isLoading) return <Loading />;
   if (data.error) return <ErrorText error={data.error} />;
-  const { unit, ancestors, children, history, runs, anomalies } = data.data as {
+  const { unit, ancestors, children, history, runs, anomalies, partAnomalies, partRuns, documents } = data.data as {
+    documents: UnitDocument[];
+    partAnomalies: any[];
+    partRuns: any[];
     unit: Unit;
     ancestors: { id: string; serial: string; name: string }[];
     children: Unit[];
@@ -63,6 +72,7 @@ export function UnitDetail() {
           <span className="flex flex-wrap items-center gap-2">
             <span className="font-mono">{unit.serial}</span>
             <StatusBadge status={unit.status} />
+            {partAnomalies.length > 0 && <Badge color="amber">{partAnomalies.length} open on installed parts</Badge>}
             {unit.openAnomalies > 0 && <Badge color="red">{unit.openAnomalies} open anomal{unit.openAnomalies === 1 ? 'y' : 'ies'}</Badge>}
           </span>
         }
@@ -73,7 +83,11 @@ export function UnitDetail() {
           </>
         }
         actions={
-          editable && (
+          <>
+          <Button busy={packing} onClick={() => (setPacking(true), setPackErr(null), openBlob(`/api/units/${unit.id}/package.zip`, `${unit.serial}_data-package.zip`).catch(setPackErr).finally(() => setPacking(false)))}>
+            Data package
+          </Button>
+          {editable && (
             <>
               <Button onClick={() => setStatusOpen(true)}>Change status</Button>
               <Button onClick={() => setInstallOpen(true)}>{unit.parentId ? 'Move' : 'Install'}</Button>
@@ -92,10 +106,11 @@ export function UnitDetail() {
                 Edit
               </Button>
             </>
-          )
+          )}
+          </>
         }
       />
-      <ErrorText error={remove.error} />
+      <ErrorText error={remove.error ?? packErr} />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
@@ -112,6 +127,11 @@ export function UnitDetail() {
               </Detail>
               <Detail label="Location">{unit.location || '—'}</Detail>
               <Detail label="Runs">{unit.runCount}</Detail>
+              <Detail label="Requirements">
+                <Link to={`/verification?unit=${unit.id}`} className="text-indigo-600 hover:underline">
+                  Verification matrix
+                </Link>
+              </Detail>
               {unit.notes && (
                 <div className="col-span-full">
                   <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">Notes</dt>
@@ -145,6 +165,39 @@ export function UnitDetail() {
             )}
           </Card>
 
+          {(partAnomalies.length > 0 || partRuns.length > 0) && (
+            <Card title="Tests and open anomalies of installed parts">
+              {partAnomalies.length > 0 && (
+                <ul className="mb-3 space-y-1 text-sm">
+                  {partAnomalies.map((a) => (
+                    <li key={a.id} className="flex flex-wrap items-center gap-2">
+                      <Link to={`/anomalies/${a.id}`} className="font-mono text-xs font-semibold text-indigo-600 hover:underline">
+                        AR-{String(a.number).padStart(4, '0')}
+                      </Link>
+                      <span className="font-mono text-xs text-slate-500">{a.serial}</span>
+                      <span className="min-w-0 flex-1 truncate text-slate-800">{a.title}</span>
+                      <StatusBadge status={a.severity} />
+                      <StatusBadge status={a.status} />
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <ul className="space-y-1 text-sm">
+                {partRuns.map((r) => (
+                  <li key={r.id} className="flex flex-wrap items-center gap-2">
+                    <Link to={`/runs/${r.id}`} className="font-mono text-xs font-semibold text-indigo-600 hover:underline">
+                      {runCode(r.run_no)}
+                    </Link>
+                    <span className="font-mono text-xs text-slate-500">{r.serial}</span>
+                    <span className="min-w-0 flex-1 truncate text-slate-800">{r.title}</span>
+                    <StatusBadge status={r.result ?? r.status} />
+                  </li>
+                ))}
+              </ul>
+              {partRuns.length === 30 && <p className="mt-2 text-xs text-slate-500">The latest 30 runs are shown.</p>}
+            </Card>
+          )}
+
           <Card title={`Test history (${runs.length})`} padded={runs.length === 0}>
             {runs.length === 0 ? (
               <p className="text-sm text-slate-500">No runs yet. Pick this unit when you start a run and it shows up here.</p>
@@ -171,6 +224,8 @@ export function UnitDetail() {
                       <div className="text-slate-800">{r.title}</div>
                       <div className="text-xs text-slate-500">
                         {r.procedure_number} v{r.version_no}
+                        {r.phase && ` · ${PHASE_LABELS[r.phase as keyof typeof PHASE_LABELS]}`}
+                        {r.typed_serial && ' · serial typed by hand before this unit was registered'}
                       </div>
                     </td>
                     <td className={tdCls}>
@@ -183,6 +238,9 @@ export function UnitDetail() {
               </Table>
             )}
           </Card>
+
+          <UnitTrends unitId={unit.id} />
+          {unit.partNumber && <Siblings unitId={unit.id} partNumber={unit.partNumber} />}
 
           <Card
             title={`Anomalies (${anomalies.length})`}
@@ -215,6 +273,8 @@ export function UnitDetail() {
         </div>
 
         <div className="space-y-4">
+          <Documents unitId={unit.id} documents={documents} canEdit={user.roles.some((r) => r !== 'viewer' && r !== 'instrument')} onChange={refresh} />
+          <HardwareLog unitId={unit.id} />
           <Card title="Configuration history">
             {user.roles.some((r) => r !== 'viewer') && (
               <div className="mb-4 space-y-2">
@@ -251,6 +311,76 @@ export function UnitDetail() {
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} unit={unit} units={allUnits.data ?? []} onDone={refresh} />
       <NewAnomalyModal open={anomalyOpen} onClose={() => setAnomalyOpen(false)} unitId={unit.id} />
     </div>
+  );
+}
+
+interface UnitDocument {
+  id: string;
+  attachmentId: string;
+  filename: string;
+  mime: string;
+  note: string;
+  by: string;
+  at: string;
+}
+
+/** Files from outside the app that go into this unit's data package. */
+function Documents({ unitId, documents, canEdit, onChange }: { unitId: string; documents: UnitDocument[]; canEdit: boolean; onChange: () => void }) {
+  const [files, setFiles] = useState<File[]>([]);
+  const [note, setNote] = useState('');
+  const add = useMutation({
+    mutationFn: async () => {
+      for (const f of files) {
+        await api.post(`/api/units/${unitId}/files`, { ...(await sendFile(f, true)), note });
+        setFiles((l) => l.filter((x) => x !== f)); // a second try only sends what is left
+      }
+    },
+    onSuccess: () => setNote(''),
+    onSettled: onChange,
+  });
+  const withdraw = useMutation({ mutationFn: (b: { documentId: string; reason: string }) => api.post(`/api/units/${unitId}/files/withdraw`, b), onSuccess: onChange });
+  return (
+    <Card title={`Documents (${documents.length})`}>
+      {documents.length === 0 && <p className="text-sm text-slate-500">Add certificates, lab reports or drawings. They go into the data package.</p>}
+      <ul className="space-y-2 text-sm">
+        {documents.map((d) => (
+          <li key={d.id}>
+            <button className="break-all text-left text-indigo-600 hover:underline" onClick={() => openBlob(`/api/attachments/${d.attachmentId}`, d.mime.startsWith('image/') ? undefined : d.filename).catch(() => {})}>
+              {d.filename}
+            </button>
+            {d.note && <div className="text-xs text-slate-600">{d.note}</div>}
+            <div className="flex gap-2 text-xs text-slate-500">
+              {d.by} · {fmtTime(d.at)}
+              {canEdit && (
+                <button
+                  className="text-slate-400 hover:text-red-600 hover:underline"
+                  onClick={() => {
+                    const reason = prompt(`Take ${d.filename} out of the data package? The history keeps it. Reason:`);
+                    if (reason?.trim()) withdraw.mutate({ documentId: d.id, reason });
+                  }}
+                >
+                  Withdraw
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+      {canEdit && (
+        <div className="mt-3 space-y-2 border-t border-slate-100 pt-3">
+          <input key={documents.length} type="file" multiple aria-label="Documents" className="w-full text-sm" onChange={(e) => setFiles(Array.from(e.target.files ?? []))} />
+          {files.length > 0 && (
+            <div className="flex gap-2">
+              <Input aria-label="Note about the documents" placeholder="Note, e.g. vibration lab report" value={note} onChange={(e) => setNote(e.target.value)} />
+              <Button variant="primary" busy={add.isPending} onClick={() => add.mutate()}>
+                Add
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+      <ErrorText error={add.error ?? withdraw.error} />
+    </Card>
   );
 }
 
@@ -339,6 +469,20 @@ function describe(h: HistoryEvent): ReactNode {
       return (
         <>
           Removed from {unitLink(d.parentId, d.parentSerial)}
+          {reason}
+        </>
+      );
+    case 'document':
+      return (
+        <>
+          Document added: <b>{d.filename}</b>
+          {d.note && <span className="text-slate-500"> — {d.note}</span>}
+        </>
+      );
+    case 'document_withdrawn':
+      return (
+        <>
+          Document withdrawn: <b>{d.filename}</b>
           {reason}
         </>
       );

@@ -10,6 +10,9 @@ services:
       DATABASE_URL: postgres://ingenium:${POSTGRES_PASSWORD:-change-me}@db:5432/ingenium
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       BANNER_TEXT: ${BANNER_TEXT:-}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      TIME_ZONE: ${TIME_ZONE:-}
       # SEED_DEMO: "true"       # load example data into an empty database
       # SIM_TELEMETRY: "true"   # publish simulated flatsat telemetry
     volumes: ["appdata:/data"]

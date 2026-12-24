@@ -15,6 +15,7 @@
     "build": "vite build",
     "start": "node src/server/index.ts",
     "seed": "node src/server/seed-cli.ts",
+    "restore": "node src/server/restore-cli.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "e2e": "playwright test",

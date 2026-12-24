@@ -1,27 +1,36 @@
 import { useEffect, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
-import { api } from '../../api.ts';
+import { Link } from 'react-router';
+import { compressImage } from '../../files.ts';
+import { StepText } from '../procedure/ContentView.tsx';
+import { api, openBlob } from '../../api.ts';
 import { useTelemetry } from '../../live.ts';
 import { hasRole, ROLE_LABELS, type User } from '../../session.tsx';
 import {
+  ACCEPTING_DISPOSITIONS,
   checkAction,
   currentValue,
   DISPOSITION_LABELS,
   DISPOSITIONS,
+  effectiveValue,
+  isQaGate,
   needsReauth,
   signatureMeaning,
   stepWorkable,
+  timerRunning,
   type Action,
   type Attempt,
   type RunState,
   type StepState,
 } from '../../../shared/run.ts';
-import { describeLimits, evaluate } from '../../../shared/limits.ts';
-import type { InputField } from '../../../shared/schema.ts';
+import { ambiguousComma, describeLimits, evaluate, fmt, shiftText } from '../../../shared/limits.ts';
+import { formulaToText } from '../../../shared/formula.ts';
+import { TIMER_UNITS, type InputField, type Step } from '../../../shared/schema.ts';
 import { AttachmentImage, Avatar, Badge, Button, cx, ErrorText, Field, fmtTime, Input, Modal, Select, SignatureDialog, StatusBadge, Textarea } from '../../ui.tsx';
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import type { Presence } from './useRun.ts';
 
-export type Submit = (action: Action, auth?: { password?: string; signAs?: { email: string; password: string } }) => Promise<unknown>;
+export type Submit = (action: Action, auth?: { password?: string; signAs?: { email: string; password: string }; online?: boolean; file?: { blob: Blob; name: string } }) => Promise<unknown>;
 
 const CALLOUT: Record<string, string> = {
   note: 'border-sky-200 bg-sky-50 text-sky-900',
@@ -37,22 +46,6 @@ function EvalBadge({ state }: { state: string }) {
   return null;
 }
 
-/** Shrink a camera photo before upload (tablet photos are often 5–12 MB). */
-async function compressImage(file: File, maxDim = 1600): Promise<Blob> {
-  if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
-  try {
-    const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(bmp.width * scale);
-    canvas.height = Math.round(bmp.height * scale);
-    canvas.getContext('2d')!.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
-    return blob && blob.size < file.size ? blob : file;
-  } catch {
-    return file;
-  }
-}
 
 function SourceBadge({ source }: { source?: { kind: string; name: string; channel?: string } }) {
   if (!source) return null;
@@ -73,6 +66,7 @@ function InputRow({
   submit,
   locked,
   onError,
+  onAnomaly,
 }: {
   field: InputField;
   st: StepState;
@@ -81,9 +75,12 @@ function InputRow({
   submit: Submit;
   locked: string | null;
   onError: (e: unknown) => void;
+  onAnomaly: () => void;
 }) {
   const hist = st.attempt.values[field.key] ?? [];
-  const cur = currentValue(st.attempt, field.key);
+  const cur = field.type === 'calc' || field.type === 'timer' ? effectiveValue(st.step, st.attempt, field.key) : currentValue(st.attempt, field.key);
+  const baseline = field.metric ? state.started?.baseline?.values[field.metric] : undefined;
+  const earlier = field.type === 'number' && field.metric && !cur ? earlierValue(state, st, field) : null;
   const ev = st.evaluations[field.key] ?? { state: 'empty' };
   const [draft, setDraft] = useState(cur?.value ?? '');
   const [busy, setBusy] = useState(false);
@@ -91,6 +88,7 @@ function InputRow({
   const [reason, setReason] = useState('');
   const [devOpen, setDevOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const anyRef = useRef<HTMLInputElement>(null);
   const tlm = useTelemetry();
   const live = field.channel ? tlm.get(field.channel) : undefined;
   const liveAge = live ? (Date.now() - Date.parse(live.at)) / 1000 : Infinity;
@@ -99,8 +97,8 @@ function InputRow({
     setDraft(cur?.value ?? '');
   }, [cur?.value]);
 
-  const record = async (value: string, source?: any, why?: string) => {
-    if (cur && !why) {
+  const record = async (value: string, source?: any, why?: string, live = false) => {
+    if (cur && !why && field.type !== 'timer') {
       if (cur.value === value) return;
       setReason('');
       setReasonFor({ value, source });
@@ -108,7 +106,7 @@ function InputRow({
     }
     setBusy(true);
     try {
-      await submit({ type: 'value_recorded', stepKey: st.key, inputKey: field.key, value, ...(why ? { reason: why } : {}), ...(source ? { source } : {}) });
+      await submit({ type: 'value_recorded', stepKey: st.key, inputKey: field.key, value, ...(why ? { reason: why } : {}), ...(source ? { source } : {}) }, live || field.type === 'timer' ? { online: true } : {});
     } catch (e) {
       onError(e);
       setDraft(cur?.value ?? '');
@@ -117,7 +115,11 @@ function InputRow({
     }
   };
 
-  const draftEval = field.type === 'number' || field.type === 'text' ? evaluate(field, draft) : ev;
+  // Many tablets have only a comma on the number pad. 7,9 can only mean 7.9, but 3,135 has two readings.
+  const comma = field.type === 'number' && ambiguousComma(draft) ? draft.trim().replace(',', '.') : null;
+  const twoReadings = comma !== null && /,\d{3}$/.test(draft.trim());
+  const typed = comma !== null && !twoReadings ? comma : draft.trim();
+  const draftEval = field.type === 'number' || field.type === 'text' ? evaluate(field, typed, baseline) : ev;
   const disabled = !!locked || busy;
   const photos = st.attempt.attachments.filter((a) => a.inputKey === field.key);
 
@@ -128,14 +130,16 @@ function InputRow({
       for (const f of Array.from(files)) {
         const blob = await compressImage(f);
         const name = blob === f ? f.name : f.name.replace(/\.\w+$/, '') + '.jpg';
-        const a = await api.upload(blob, name);
-        await submit({ type: 'attachment_added', stepKey: st.key, inputKey: field.key, attachmentId: a.id, filename: a.filename, mime: a.mime, size: a.size });
+        // The ID is the file's own fingerprint, so it is known before the server has the file.
+        const id = bytesToHex(sha256(new Uint8Array(await blob.arrayBuffer())));
+        await submit({ type: 'attachment_added', stepKey: st.key, inputKey: field.key, attachmentId: id, filename: name, mime: blob.type || 'application/octet-stream', size: blob.size }, { file: { blob, name } });
       }
     } catch (e) {
       onError(e);
     } finally {
       setBusy(false);
       if (fileRef.current) fileRef.current.value = '';
+      if (anyRef.current) anyRef.current.value = '';
     }
   };
 
@@ -166,18 +170,38 @@ function InputRow({
                 placeholder={field.type === 'number' ? (field.nominal !== undefined ? `nominal ${field.nominal}` : 'Enter value') : 'Enter text'}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && draft.trim() && draft !== cur?.value) record(draft.trim());
+                  if (e.key === 'Enter' && typed && !twoReadings && draftEval.state !== 'invalid') record(typed);
                 }}
                 className={cx('pr-14 text-base tabular-nums', draftEval.state === 'fail' && draft !== '' ? 'ring-red-400' : draftEval.state === 'pass' && draft !== '' ? 'ring-emerald-400' : '')}
               />
               {field.unit && <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-sm text-slate-400">{field.unit}</span>}
             </div>
-            {draft.trim() !== '' && draft !== (cur?.value ?? '') && (
-              <Button variant="primary" busy={busy} disabled={!!locked || draftEval.state === 'invalid'} onClick={() => record(draft.trim())}>
+            {draft.trim() !== '' && typed !== (cur?.value ?? '') && !twoReadings && (
+              <Button variant="primary" busy={busy} disabled={!!locked || draftEval.state === 'invalid'} onClick={() => record(typed)}>
                 {cur ? 'Correct' : 'Record'}
               </Button>
             )}
+            {twoReadings &&
+              [comma!, draft.trim().replace(',', '')].map((v) => (
+                <Button key={v} disabled={disabled} onClick={() => setDraft(v)}>
+                  I mean {v}
+                </Button>
+              ))}
+            {cur && field.type === 'number' && typed === cur.value && !locked && st.attempt.deviations.some((d) => d.inputKey === field.key) && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => (setReason(''), setReasonFor({ value: cur.value }))}>
+                Same reading again
+              </Button>
+            )}
           </>
+        ) : field.type === 'timer' ? (
+          <TimerField field={field} running={timerRunning(st.attempt, field.key)?.at} value={cur?.value} disabled={disabled} onStart={() => (cur ? (setReason(''), setReasonFor({ value: 'start' })) : record('start', undefined, undefined, true))} onStop={() => record('stop', undefined, undefined, true)} />
+        ) : field.type === 'calc' ? (
+          <div className="text-sm">
+            <span className="text-base font-semibold tabular-nums text-slate-900">{cur && ev.state !== 'invalid' ? `${fmt(Number(cur.value))}${field.unit ? ' ' + field.unit : ''}` : '—'}</span>
+            <span className="ml-2 font-mono text-xs text-slate-500">= {formulaToText(field.formula ?? '', st.step.inputs)}</span>
+            {!cur && <div className="text-xs text-slate-400">Calculated when the values above are recorded.</div>}
+            {cur && ev.state === 'invalid' && <div className="text-xs text-red-600">Cannot be calculated from these values (division by zero?).</div>}
+          </div>
         ) : field.type === 'checkbox' ? (
           <button
             disabled={disabled}
@@ -209,17 +233,24 @@ function InputRow({
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             {photos.map((p) => (
-              <a key={p.attachmentId + p.seq} className="block" onClick={(e) => e.preventDefault()}>
-                <AttachmentImage id={p.attachmentId} alt={p.filename} className="h-20 w-28 rounded-md object-cover ring-1 ring-slate-200" />
-              </a>
+              <AttachmentTile key={p.attachmentId + p.seq} a={p} />
             ))}
             <input ref={fileRef} type="file" accept="image/*" capture="environment" multiple className="hidden" onChange={(e) => upload(e.target.files)} />
             <Button disabled={disabled} busy={busy} onClick={() => fileRef.current?.click()}>
               📷 {photos.length ? 'Add photo' : 'Take / upload photo'}
             </Button>
+            <input ref={anyRef} type="file" multiple aria-label={`Attach a file to ${field.label}`} className="hidden" onChange={(e) => upload(e.target.files)} />
+            <Button disabled={disabled} onClick={() => anyRef.current?.click()} title="Plot, log, CSV, PDF…">
+              📎 Attach file
+            </Button>
           </div>
         )}
 
+        {earlier && (
+          <Button size="sm" disabled={disabled} onClick={() => record(earlier.value)}>
+            Use {earlier.value} from step {earlier.number}
+          </Button>
+        )}
         {field.channel && field.type !== 'photo' && (
           <div className={cx('flex items-center gap-2 rounded-lg border px-2.5 py-1.5', live && liveAge < 10 ? 'border-indigo-200 bg-indigo-50' : 'border-slate-200 bg-slate-50')}>
             <span className={cx('h-2 w-2 rounded-full', live && liveAge < 10 ? 'animate-pulse bg-emerald-500' : 'bg-slate-300')} />
@@ -234,16 +265,23 @@ function InputRow({
         )}
       </div>
 
+      {/* a failed comparison already says all this in its message */}
+      {!(ev.state === 'fail' && ev.message.startsWith('Moved ')) && (shiftText(field, ev) || (baseline && ev.state === 'empty')) && (
+        <div className={cx('mt-1.5 text-xs', field.maxShiftPct !== undefined && !('shift' in ev && ev.shift) && ev.state !== 'empty' ? 'text-amber-700' : 'text-slate-500')}>
+          {shiftText(field, ev) || `Baseline: ${fmt(baseline!.value)}${field.unit ? ' ' + field.unit : ''} in RUN-${String(baseline!.runNo).padStart(4, '0')}`}
+        </div>
+      )}
       {ev.state === 'fail' && 'message' in ev && <div className="mt-1.5 text-xs font-medium text-red-700">{ev.message}</div>}
       {draft !== '' && draft !== cur?.value && draftEval.state === 'fail' && 'message' in draftEval && <div className="mt-1.5 text-xs text-red-600">Will be out of limits: {draftEval.message}</div>}
-      {draft !== '' && draftEval.state === 'invalid' && 'message' in draftEval && <div className="mt-1.5 text-xs text-red-600">{draftEval.message}</div>}
+      {comma !== null && !twoReadings && draftEval.state !== 'invalid' && <div className="mt-1.5 text-xs text-slate-500">Recorded as {comma}.</div>}
+      {draft !== '' && !twoReadings && draftEval.state === 'invalid' && 'message' in draftEval && <div className="mt-1.5 text-xs text-red-600">{draftEval.message}</div>}
 
       {hist.length > 0 && (
         <div className="mt-2 space-y-0.5 text-xs text-slate-500">
           {hist.map((h, i) => (
-            <div key={h.seq} className={cx(i < hist.length - 1 && 'line-through decoration-slate-400')}>
+            <div key={h.seq} className={cx(i < hist.length - (field.type === 'timer' ? 2 : 1) && 'line-through decoration-slate-400')}>
               <span className="font-mono text-slate-700">
-                {field.type === 'checkbox' ? (h.value === 'true' ? '✓ confirmed' : '✗ unchecked') : h.value}
+                {field.type === 'checkbox' ? (h.value === 'true' ? '✓ confirmed' : '✗ unchecked') : field.type === 'timer' ? (h.value === 'start' ? 'started' : 'stopped') : h.value}
                 {field.unit && field.type === 'number' ? ` ${field.unit}` : ''}
               </span>{' '}
               — {h.name}, {fmtTime(h.at, true)}
@@ -270,20 +308,30 @@ function InputRow({
 
       {canDeviate && !locked && (
         <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-red-700">Re-measure, or record a deviation to continue.</span>
+          <span className="text-red-700">
+            {st.attempt.deviations.some((d) => d.inputKey === field.key && d.seq > (cur?.seq ?? 0)) ? 'This value was not accepted. Repeat the step after the fix, or mark the step failed.' : 'Re-measure, or record a deviation to continue.'}
+          </span>
           <Button size="sm" variant="warning" onClick={() => setDevOpen(true)}>
             Record deviation
+          </Button>
+          <Button size="sm" onClick={onAnomaly}>
+            Open anomaly
           </Button>
         </div>
       )}
       {ev.state === 'fail' && st.unresolvedFailures.includes(field.key) && !hasRole(user, 'qa', 'conductor') && (
-        <div className="mt-2 text-xs text-red-700">Re-measure, or ask QA / the Test Conductor to record a deviation.</div>
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-700">
+          Re-measure, or ask QA / the Test Conductor to record a deviation.
+          <Button size="sm" onClick={onAnomaly}>
+            Open anomaly
+          </Button>
+        </div>
       )}
 
       <Modal
         open={!!reasonFor}
         onClose={() => setReasonFor(null)}
-        title="Reason for correction"
+        title={field.type === 'timer' ? 'Time this again' : 'Reason for correction'}
         footer={
           <>
             <Button onClick={() => (setReasonFor(null), setDraft(cur?.value ?? ''))}>Cancel</Button>
@@ -296,13 +344,21 @@ function InputRow({
                 record(r.value, r.source, reason.trim());
               }}
             >
-              Save correction
+              {field.type === 'timer' ? 'Start again' : 'Save correction'}
             </Button>
           </>
         }
       >
         <p className="text-sm text-slate-600">
-          Changing <b>{field.label}</b> from <code>{cur?.value}</code> to <code>{reasonFor?.value}</code>. The original value stays in the record.
+          {field.type === 'timer' ? (
+            <>
+              This starts <b>{field.label}</b> again from zero. The first time ({cur?.value} {field.unit}) stays in the record.
+            </>
+          ) : (
+            <>
+              Changing <b>{field.label}</b> from <code>{cur?.value}</code> to <code>{reasonFor?.value}</code>. The original value stays in the record.
+            </>
+          )}
         </p>
         <Field label="Reason">
           <Input autoFocus value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Entry error — decimal point misplaced" />
@@ -313,6 +369,74 @@ function InputRow({
       {void state}
     </div>
   );
+}
+
+/** Start/Stop with a live clock. The recorded time is the server's, so a tablet with a wrong clock cannot change it. */
+function TimerField({ field, running, value, disabled, onStart, onStop }: { field: InputField; running?: string; value?: string; disabled: boolean; onStart: () => void; onStop: () => void }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [running]);
+  const s = running ? Math.max(0, Math.floor((Date.now() - Date.parse(running)) / 1000)) : 0;
+  const left = running && field.min !== undefined ? (field.min * TIMER_UNITS[field.unit ?? 'min']) / 1000 - s : null;
+  const clock = (n: number) => [Math.floor(n / 3600), Math.floor(n / 60) % 60, Math.floor(n) % 60].map((x) => String(x).padStart(2, '0')).join(':');
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      {running ? (
+        <>
+          <span className="font-mono text-lg font-semibold tabular-nums text-slate-900" role="timer">
+            {clock(s)}
+          </span>
+          <Button variant={left !== null && left > 0 ? 'secondary' : 'primary'} disabled={disabled} onClick={onStop}>
+            Stop
+          </Button>
+          {left !== null && <span className={cx('text-xs', left > 0 ? 'text-amber-700' : 'text-emerald-700')}>{left > 0 ? `${clock(Math.ceil(left))} to go` : 'Minimum time reached'}</span>}
+        </>
+      ) : (
+        <>
+          {value !== undefined && (
+            <span className="text-base font-semibold tabular-nums text-slate-900">
+              {value} {field.unit}
+            </span>
+          )}
+          <Button disabled={disabled} onClick={onStart}>
+            {value === undefined ? 'Start timer' : 'Time again'}
+          </Button>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function AttachmentTile({ a }: { a: { attachmentId: string; filename: string; mime?: string } }) {
+  const open = () => openBlob(`/api/attachments/${a.attachmentId}`, a.mime?.startsWith('image/') ? undefined : a.filename).catch(() => {});
+  if (a.mime && !a.mime.startsWith('image/'))
+    return (
+      <button onClick={open} className="flex h-20 w-28 flex-col items-center justify-center gap-1 rounded-md bg-slate-50 px-1.5 text-[11px] text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100" title={`Download ${a.filename}`}>
+        <span aria-hidden className="text-lg leading-none">📄</span>
+        <span className="line-clamp-2 break-all text-center leading-tight">{a.filename}</span>
+      </button>
+    );
+  return (
+    <button onClick={open} title={`Open ${a.filename}`}>
+      <AttachmentImage id={a.attachmentId} alt={a.filename} className="h-20 w-28 rounded-md object-cover ring-1 ring-slate-200" />
+    </button>
+  );
+}
+
+/** The same named measurement recorded in an earlier step of this run, to save copying it by hand. */
+function earlierValue(state: RunState, st: StepState, field: InputField): { value: string; number: string } | null {
+  for (const s of state.steps.slice(0, state.steps.indexOf(st)).reverse()) {
+    if (s.deleted || s.status === 'failed' || s.status === 'skipped') continue;
+    for (const f of s.step.inputs) {
+      if (f.metric !== field.metric || (f.unit ?? '') !== (field.unit ?? '')) continue;
+      const v = effectiveValue(s.step, s.attempt, f.key);
+      if (v && v.value !== 'error') return { value: v.value, number: s.number };
+    }
+  }
+  return null;
 }
 
 function DeviationDialog({ open, onClose, field, value, stepKey, submit }: { open: boolean; onClose: () => void; field: InputField; value: string; stepKey: string; submit: Submit }) {
@@ -366,6 +490,9 @@ function DeviationDialog({ open, onClose, field, value, stepKey, submit }: { ope
           ))}
         </Select>
       </Field>
+      {!ACCEPTING_DISPOSITIONS.includes(disposition) && (
+        <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">This records the decision but does not accept the value, so the step cannot be signed as it is. Repeat the step after the fix, or mark it failed.</p>
+      )}
       <Field label="Justification">
         <Textarea value={justification} onChange={(e) => setJustification(e.target.value)} />
       </Field>
@@ -375,15 +502,19 @@ function DeviationDialog({ open, onClose, field, value, stepKey, submit }: { ope
   );
 }
 
-function AttemptSummary({ a, n }: { a: Attempt; n: number }) {
+function AttemptSummary({ a, n, step }: { a: Attempt; n: number; step: Step }) {
+  const shown = step.inputs.flatMap((f) => {
+    const v = f.type === 'photo' ? undefined : effectiveValue(step, a, f.key);
+    return v ? [{ f, v, ev: evaluate(f, v.value) }] : [];
+  });
   return (
     <div className="rounded-md border border-slate-200 bg-slate-50 p-2 text-xs text-slate-600">
       <div className="font-semibold text-slate-700">
         Attempt {n} {a.outcome ? `— ${a.outcome.type}: ${a.outcome.reason}` : ''} {a.repeatReason ? `(repeated: ${a.repeatReason})` : ''}
       </div>
-      {Object.entries(a.values).map(([k, v]) => (
-        <div key={k}>
-          {k}: {v[v.length - 1].value}
+      {shown.map(({ f, v, ev }) => (
+        <div key={f.key} className={ev.state === 'fail' ? 'text-red-700' : ''}>
+          {f.label}: {f.type === 'checkbox' ? (v.value === 'true' ? 'confirmed' : 'not confirmed') : v.value} {f.unit} {ev.state === 'fail' && `(out of limits: ${describeLimits(f)})`}
         </div>
       ))}
       {Object.values(a.signatures).map((s) => (
@@ -405,6 +536,7 @@ export function StepCard({
   onFocus,
   onRedline,
   onAnomaly,
+  anomalies,
   setError,
 }: {
   st: StepState;
@@ -416,6 +548,8 @@ export function StepCard({
   onFocus: () => void;
   onRedline: (kind: 'modify' | 'add' | 'delete', st: StepState) => void;
   onAnomaly: (st: StepState) => void;
+  /** Anomalies opened from this step. */
+  anomalies: { id: string; code: string; title: string; status: string }[];
   setError: (e: unknown) => void;
 }) {
   const [signSlot, setSignSlot] = useState<{ key: string; asOther: boolean } | null>(null);
@@ -464,7 +598,7 @@ export function StepCard({
   }
 
   return (
-    <article id={`step-${st.key}`} onClick={onFocus} className={cx('scroll-mt-24 rounded-xl border bg-white shadow-sm transition', statusTone)}>
+    <article id={`step-${st.key}`} onClick={onFocus} className={cx('scroll-mt-44 lg:scroll-mt-4 rounded-xl border bg-white shadow-sm transition', statusTone)}>
       <header className="flex flex-wrap items-start gap-2 border-b border-slate-100 px-4 py-3">
         <span className={cx('mt-0.5 flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 font-mono text-xs font-semibold', st.status === 'complete' ? 'bg-emerald-600 text-white' : st.status === 'failed' ? 'bg-red-600 text-white' : 'bg-slate-100 text-slate-700')}>
           {st.status === 'complete' ? '✓' : st.number}
@@ -478,6 +612,11 @@ export function StepCard({
             {st.status !== 'pending' && <StatusBadge status={st.status} />}
             {s.holdPoint && <Badge color="amber">⛔ Hold point</Badge>}
             {s.hazardous && <Badge color="red">⚠ Hazardous</Badge>}
+            {s.verifies?.map((v) => (
+              <Badge key={v} color="blue">
+                Verifies {v}
+              </Badge>
+            ))}
             {st.origin === 'redline_added' && <Badge color="red">Added by redline</Badge>}
             {st.originalStep && <Badge color="red">Changed by redline</Badge>}
             {st.previousAttempts.length > 0 && <Badge color="gray">Attempt {st.previousAttempts.length + 1}</Badge>}
@@ -501,14 +640,18 @@ export function StepCard({
                     ['Propose change (redline)', () => onRedline('modify', st)],
                     ['Add a step after this', () => onRedline('add', st)],
                     ['Delete this step (redline)', () => onRedline('delete', st)],
-                    ['Mark step failed', () => setOutcome('step_failed')],
-                    ...(hasRole(user, 'conductor') ? [['Skip step', () => setOutcome('step_skipped')] as const] : []),
-                    ['Repeat step', () => setOutcome('step_repeated')],
+                    ...(hasRole(user, 'conductor', 'qa') ? [['Mark step failed', () => setOutcome('step_failed')] as const] : []),
+                    ...(isQaGate(s)
+                      ? [['Waive hold point (QA)', () => (setSignErr(null), setOutcome('step_skipped'))] as const]
+                      : hasRole(user, 'conductor')
+                        ? [['Skip step', () => setOutcome('step_skipped')] as const]
+                        : []),
+                    ...(hasRole(user, 'conductor') ? [['Repeat step', () => setOutcome('step_repeated')] as const] : []),
                     ['Open anomaly report', () => onAnomaly(st)],
                   ].map(([label, fn]) => (
                     <button
                       key={label as string}
-                      className="block w-full px-3 py-1.5 text-left hover:bg-slate-50"
+                      className="block w-full px-3 py-1.5 text-left hover:bg-slate-50 pointer-coarse:py-3"
                       onClick={() => {
                         setMenu(false);
                         setText('');
@@ -531,6 +674,11 @@ export function StepCard({
             <b>{r.lineType === 'blueline' ? 'Blueline' : 'Redline'} pending approval</b> ({r.kind}) proposed by {r.proposedBy.name}: “{r.reason}”. See the Redlines panel.
           </div>
         ))}
+        {anomalies.map((a) => (
+          <Link key={a.id} to={`/anomalies/${a.id}`} className={cx('block rounded-lg border px-3 py-2 text-sm hover:underline', a.status === 'closed' ? 'border-slate-200 bg-slate-50 text-slate-600' : 'border-red-200 bg-red-50 text-red-800')}>
+            <b className="font-mono">{a.code}</b> {a.title} · {a.status}
+          </Link>
+        ))}
         {s.callouts.map((c, i) => (
           <div key={i} className={cx('rounded-lg border px-3 py-2 text-sm', CALLOUT[c.level])}>
             <span className="mr-1 font-semibold uppercase">{c.level}:</span>
@@ -539,14 +687,14 @@ export function StepCard({
         ))}
         {s.body && (
           <div className="prose-step text-[15px] leading-relaxed text-slate-700">
-            <Markdown>{s.body}</Markdown>
+            <StepText text={s.body} />
           </div>
         )}
         {st.originalStep && st.originalStep.body !== s.body && (
           <details className="text-xs text-slate-500">
             <summary className="cursor-pointer">Show original wording</summary>
             <div className="prose-step mt-1 rounded bg-slate-50 p-2 line-through decoration-red-400">
-              <Markdown>{st.originalStep.body}</Markdown>
+              <StepText text={st.originalStep.body} />
             </div>
           </details>
         )}
@@ -558,7 +706,7 @@ export function StepCard({
         {s.inputs.length > 0 && (
           <div className="space-y-2">
             {s.inputs.map((f) => (
-              <InputRow key={f.key} field={f} st={st} state={state} user={user} submit={submit} locked={closed ? 'closed' : locked} onError={setError} />
+              <InputRow key={f.key} field={f} st={st} state={state} user={user} submit={submit} locked={closed ? 'closed' : locked} onError={setError} onAnomaly={() => onAnomaly(st)} />
             ))}
           </div>
         )}
@@ -568,7 +716,7 @@ export function StepCard({
             {st.attempt.attachments
               .filter((a) => !a.inputKey)
               .map((a) => (
-                <AttachmentImage key={a.seq} id={a.attachmentId} alt={a.filename} className="h-20 w-28 rounded-md object-cover ring-1 ring-slate-200" />
+                <AttachmentTile key={a.seq} a={a} />
               ))}
           </div>
         )}
@@ -621,7 +769,7 @@ export function StepCard({
                     >
                       Sign
                     </Button>
-                    <button className="text-xs text-indigo-600 hover:underline" onClick={(e) => (e.stopPropagation(), setSignErr(null), setSignSlot({ key: slot.key, asOther: true }))}>
+                    <button className="text-xs text-indigo-600 hover:underline pointer-coarse:min-h-11 pointer-coarse:px-3" onClick={(e) => (e.stopPropagation(), setSignErr(null), setSignSlot({ key: slot.key, asOther: true }))}>
                       sign as…
                     </button>
                   </div>
@@ -646,7 +794,7 @@ export function StepCard({
             <summary className="cursor-pointer text-xs text-slate-500">Earlier attempts ({st.previousAttempts.length})</summary>
             <div className="mt-2 space-y-2">
               {st.previousAttempts.map((a, i) => (
-                <AttemptSummary key={i} a={a} n={i + 1} />
+                <AttemptSummary key={i} a={a} n={i + 1} step={a.step ?? s} />
               ))}
             </div>
           </details>
@@ -664,8 +812,34 @@ export function StepCard({
         onSign={(auth) => signSlot && doSign(signSlot.key, auth)}
       />
 
+      <SignatureDialog
+        open={outcome === 'step_skipped' && isQaGate(s)}
+        onClose={() => setOutcome(null)}
+        title={`Waive QA hold point ${st.number}`}
+        meaning="QA accepts that work continues past this hold point without completing it. The waiver, the reason and your name go in the record."
+        busy={busy === 'outcome'}
+        error={signErr}
+        onSign={async (auth) => {
+          if (!text.trim()) return setSignErr(new Error('Write the reason for the waiver.'));
+          setBusy('outcome');
+          setSignErr(null);
+          try {
+            await submit({ type: 'step_skipped', stepKey: st.key, reason: text.trim() }, auth);
+            setOutcome(null);
+          } catch (e) {
+            setSignErr(e);
+          } finally {
+            setBusy(null);
+          }
+        }}
+      >
+        <Field label="Reason">
+          <Textarea value={text} onChange={(e) => setText(e.target.value)} />
+        </Field>
+      </SignatureDialog>
+
       <Modal
-        open={!!outcome}
+        open={!!outcome && !(outcome === 'step_skipped' && isQaGate(s))}
         onClose={() => setOutcome(null)}
         title={outcome === 'comment' ? `Comment on step ${st.number}` : outcome === 'step_skipped' ? `Skip step ${st.number}` : outcome === 'step_failed' ? `Mark step ${st.number} failed` : `Repeat step ${st.number}`}
         footer={

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ProcedureContent } from '../src/shared/schema.ts';
 import { evaluate, describeLimits, parseNumber } from '../src/shared/limits.ts';
-import { checkAction, projectRun, type Action, type Actor, type RunEvent } from '../src/shared/run.ts';
+import { checkAction, isQaGate, projectRun, type Action, type Actor, type RunEvent } from '../src/shared/run.ts';
 import { applyRedlineToContent, diffContent } from '../src/shared/procedure.ts';
 
 const content = ProcedureContent.parse({
@@ -188,11 +188,17 @@ describe('run rules', () => {
     expect(s2.counts.total).toBe(5);
   });
 
-  it('cannot close with unfinished steps; skip needs a conductor', () => {
+  it('cannot close with unfinished steps; skip needs a conductor, and QA for a QA hold point', () => {
     const h = harness();
     expect(h.act(bob, { type: 'run_completed' })).toMatch(/not finished/);
     expect(h.act(alice, { type: 'step_skipped', stepKey: 's1', reason: 'n/a' })).toMatch(/Test Conductor/);
-    for (const k of ['s1', 's2', 's3', 's4']) expect(h.act(bob, { type: 'step_skipped', stepKey: k, reason: 'dry run' })).toBeNull();
+    const held = h.state().steps.filter((s) => isQaGate(s.step)).map((s) => s.key);
+    expect(held.length).toBeGreaterThan(0);
+    for (const k of held) {
+      expect(h.act(bob, { type: 'step_skipped', stepKey: k, reason: 'busy' })).toMatch(/QA hold point/);
+      expect(h.act(quinn, { type: 'step_skipped', stepKey: k, reason: 'waived' })).toBeNull();
+    }
+    for (const k of ['s1', 's2', 's3', 's4'].filter((k) => !held.includes(k))) expect(h.act(bob, { type: 'step_skipped', stepKey: k, reason: 'dry run' })).toBeNull();
     expect(h.act(bob, { type: 'run_completed' })).toBeNull();
   });
 

@@ -318,4 +318,82 @@ END
 $$ LANGUAGE plpgsql;
 `,
   },
+  {
+    id: 3,
+    name: 'equipment registry, run phase and baseline',
+    sql: `
+CREATE TABLE equipment (
+  id text PRIMARY KEY,
+  asset_id text NOT NULL,
+  name text NOT NULL,
+  serial text NOT NULL DEFAULT '',
+  cal_required boolean NOT NULL DEFAULT true,
+  cal_due text NOT NULL DEFAULT '',
+  location text NOT NULL DEFAULT '',
+  notes text NOT NULL DEFAULT '',
+  retired boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- next
+CREATE UNIQUE INDEX equipment_asset ON equipment (lower(asset_id));
+-- next
+CREATE TABLE requirements (
+  id text PRIMARY KEY,
+  identifier text NOT NULL,
+  title text NOT NULL,
+  text text NOT NULL DEFAULT '',
+  source text NOT NULL DEFAULT '',
+  methods jsonb NOT NULL DEFAULT '[]',
+  closure text,
+  closure_note text NOT NULL DEFAULT '',
+  closed_by_name text,
+  closed_at timestamptz,
+  reworded_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- next
+CREATE UNIQUE INDEX requirements_identifier ON requirements (lower(identifier));
+-- next
+CREATE TABLE hardware_log (
+  id text PRIMARY KEY,
+  unit_id text NOT NULL REFERENCES units(id),
+  seq integer NOT NULL,
+  at timestamptz NOT NULL DEFAULT now(),
+  kind text NOT NULL,
+  item text NOT NULL DEFAULT '',
+  value double precision,
+  value_unit text NOT NULL DEFAULT '',
+  min double precision,
+  max double precision,
+  rework boolean NOT NULL DEFAULT false,
+  equipment jsonb,
+  note text NOT NULL DEFAULT '',
+  files jsonb NOT NULL DEFAULT '[]',
+  ref_id text REFERENCES hardware_log(id),
+  run_id text REFERENCES runs(id),
+  actor_id text NOT NULL REFERENCES users(id),
+  actor_name text NOT NULL,
+  UNIQUE (unit_id, seq)
+);
+-- next
+CREATE TRIGGER hardware_log_append_only BEFORE UPDATE OR DELETE ON hardware_log FOR EACH ROW EXECUTE FUNCTION forbid_modification();
+-- next
+ALTER TABLE runs ADD COLUMN phase text;
+-- next
+ALTER TABLE runs ADD COLUMN baseline_run_id text REFERENCES runs(id);
+-- next
+CREATE INDEX runs_unit ON runs (unit_id, run_no);
+-- next
+CREATE OR REPLACE FUNCTION guard_run_context() RETURNS trigger AS $$
+BEGIN
+  IF NEW.phase IS DISTINCT FROM OLD.phase OR NEW.baseline_run_id IS DISTINCT FROM OLD.baseline_run_id OR NEW.dry_run IS DISTINCT FROM OLD.dry_run THEN
+    RAISE EXCEPTION 'A run''s phase, baseline and dry-run flag cannot change after it starts';
+  END IF;
+  RETURN NEW;
+END
+$$ LANGUAGE plpgsql;
+-- next
+CREATE TRIGGER runs_context_guard BEFORE UPDATE ON runs FOR EACH ROW EXECUTE FUNCTION guard_run_context();
+`,
+  },
 ];

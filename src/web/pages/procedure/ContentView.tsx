@@ -1,8 +1,10 @@
 // Read-only rendering of procedure content (also used as the editor's preview).
 import Markdown from 'react-markdown';
+import { TIMES } from '../../../shared/formula.ts';
 import type { Callout, InputField, ProcedureContent, Step } from '../../../shared/schema.ts';
 import { stepNumbers } from '../../../shared/schema.ts';
 import { describeLimits } from '../../../shared/limits.ts';
+import { formulaToText } from '../../../shared/formula.ts';
 import { ROLE_LABELS } from '../../session.tsx';
 import { Badge, cx } from '../../ui.tsx';
 
@@ -25,16 +27,19 @@ export function CalloutBox({ c }: { c: Callout }) {
   );
 }
 
+/** Step text as people write it: Markdown, but V*I stays a multiplication. */
+export const StepText = ({ text }: { text: string }) => <Markdown>{text.replace(TIMES, '\\*')}</Markdown>;
+
 export function MarkdownBody({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
     <div className="prose-step text-sm leading-relaxed text-slate-700">
-      <Markdown>{text}</Markdown>
+      <StepText text={text} />
     </div>
   );
 }
 
-const TYPE_LABEL: Record<InputField['type'], string> = { number: 'Number', text: 'Text', checkbox: 'Checkbox', select: 'Choice', photo: 'Photo' };
+const TYPE_LABEL: Record<InputField['type'], string> = { number: 'Number', text: 'Text', checkbox: 'Checkbox', select: 'Choice', photo: 'Photo or file', calc: 'Calculated', timer: 'Timer' };
 
 export function InputsTable({ inputs }: { inputs: InputField[] }) {
   if (!inputs.length) return null;
@@ -55,6 +60,8 @@ export function InputsTable({ inputs }: { inputs: InputField[] }) {
               <td className="px-2.5 py-1.5 text-slate-800">
                 {f.label}
                 {!f.required && <span className="ml-1 text-slate-400">(optional)</span>}
+                {f.type === 'calc' && <div className="font-mono text-[11px] text-slate-500">= {formulaToText(f.formula ?? '', inputs)}</div>}
+                {f.metric && <div className="font-mono text-[11px] text-slate-400">{f.metric}</div>}
               </td>
               <td className="px-2.5 py-1.5 text-slate-600">
                 {TYPE_LABEL[f.type]}
@@ -76,6 +83,11 @@ export function StepBadges({ step }: { step: Step }) {
     <>
       {step.holdPoint && <Badge color="amber">Hold point</Badge>}
       {step.hazardous && <Badge color="red">Hazardous</Badge>}
+      {step.verifies?.map((v) => (
+        <Badge key={v} color="blue">
+          Verifies {v}
+        </Badge>
+      ))}
     </>
   );
 }

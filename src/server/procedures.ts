@@ -1,4 +1,5 @@
 // Procedures, versions, review/approval, and folding redlines into drafts.
+import { exampleSteps } from '../shared/templates.ts';
 import { HTTPException } from 'hono/http-exception';
 import { ProcedureContent, newKey, type VersionStatus } from '../shared/schema.ts';
 import { applyRedlineToContent, diffContent, redlineApplicable, type CarriedRedline } from '../shared/procedure.ts';
@@ -136,7 +137,15 @@ export async function getProcedure(db: Db, id: string) {
      FROM runs r JOIN users u ON u.id = r.started_by WHERE r.procedure_id = $1 ORDER BY r.run_no DESC`,
     [id],
   );
+  // Approved permanent changes that people running the released version will not see.
+  const [rel] = await db.query(`SELECT id, content FROM procedure_versions WHERE procedure_id = $1 AND status = 'released'`, [id]);
+  let missing: CarriedRedlineOut[] = [];
+  if (rel) {
+    const waiting = await db.query(`SELECT d.redline_id FROM redline_dispositions d JOIN procedure_versions v ON v.id = d.version_id WHERE v.procedure_id = $1 AND v.status IN ('draft', 'in_review') AND d.decision = 'incorporated'`, [id]);
+    missing = await carriedRedlines(db, id, rel.content, undefined, new Set(waiting.map((w) => w.redline_id)));
+  }
   return {
+    redlinesNotReleased: missing.map((r) => ({ runNo: r.runNo, runId: r.runId, step: r.targetNumber, reason: r.reason })),
     procedure: { id: p.id, number: p.number, title: p.title, description: p.description, createdByName: p.created_by_name, createdAt: p.created_at },
     versions: versions.map((v) => ({ ...v, approvals: approvals.filter((a) => a.version_id === v.id).map(approvalOut) })),
     runs: runs.map(runSummaryOut),
@@ -161,6 +170,7 @@ export function runSummaryOut(r: any) {
     procedureId: r.procedure_id,
     unitId: r.unit_id ?? null,
     retestOf: r.retest_of ?? null,
+    phase: r.phase ?? null,
   };
 }
 
@@ -203,6 +213,8 @@ export async function getVersion(db: Db, id: string) {
     baseline: baseline ? { id: baseline.id, versionNo: baseline.version_no } : null,
     diff,
     carriedRedlines: carried,
+    /** Known requirement IDs, so a mistyped one can be pointed out before release. */
+    requirementIds: v.status === 'draft' || v.status === 'in_review' ? (await db.query('SELECT identifier FROM requirements')).map((r) => r.identifier as string) : [],
   };
 }
 
@@ -257,7 +269,7 @@ export async function releaseLock(db: Db, user: User, versionId: string) {
   await db.query('UPDATE procedure_versions SET locked_by = NULL, locked_at = NULL WHERE id = $1 AND locked_by = $2', [versionId, user.id]);
 }
 
-export async function saveContent(db: Db, user: User, versionId: string, rawContent: unknown, changeSummary?: string) {
+export async function saveContent(db: Db, user: User, versionId: string, rawContent: unknown, changeSummary?: string, baseHash?: string) {
   const parsed = ProcedureContent.safeParse(rawContent);
   if (!parsed.success) throw fail(400, 'The procedure has problems: ' + parsed.error.issues.map((i) => i.message).join('; '));
   const content = parsed.data;
@@ -265,6 +277,8 @@ export async function saveContent(db: Db, user: User, versionId: string, rawCont
     const v = await loadVersionRow(q, versionId, true);
     if (v.status !== 'draft') throw fail(409, `This version is ${v.status.replace('_', ' ')} and can no longer be edited.`);
     if (lockHeldByOther(v, user)) throw fail(409, 'Someone else is editing this draft.');
+    // A laptop that slept past its lock must not put its old copy over someone else's newer work.
+    if (baseHash && baseHash !== v.content_hash) throw fail(409, 'This draft was changed somewhere else after you opened it, so your last edits were not saved. Copy what you need from this page, then reload it.');
     const hash = contentHash(content);
     await q.query(
       `UPDATE procedure_versions SET content = $1, content_hash = $2, change_summary = coalesce($3, change_summary), updated_at = now(), locked_by = $4, locked_at = now() WHERE id = $5`,
@@ -297,6 +311,15 @@ export async function submitForReview(db: Db, user: User, versionId: string, cha
     if (v.status !== 'draft') throw fail(409, 'Only drafts can be sent for review.');
     const content = ProcedureContent.parse(v.content);
     if (!content.sections.some((s) => s.steps.length)) throw fail(400, 'The procedure has no steps.');
+    const examples = exampleSteps(content);
+    if (examples.length) throw fail(409, `Some steps still have template values marked EXAMPLE: ${examples.slice(0, 5).map((t) => `"${t}"`).join(', ')}${examples.length > 5 ? ` and ${examples.length - 5} more` : ''}. Check each against your own requirement document, then delete the word EXAMPLE.`);
+    // Runs are compared by measurement name, so within one procedure a name has to mean one reading.
+    const names = new Map<string, string>();
+    for (const s of content.sections.flatMap((x: any) => x.steps)) for (const f of s.inputs) {
+      if (!f.metric) continue;
+      if (names.has(f.metric)) throw fail(409, `The measurement name "${f.metric}" is used twice, in "${names.get(f.metric)}" and "${s.title}". Give each reading its own name, for example "${f.metric}.hot".`);
+      names.set(f.metric, s.title);
+    }
     const open = (await carriedRedlines(q, v.procedure_id, content, v.id)).filter((r) => !r.disposition);
     if (open.length) throw fail(409, `${open.length} redline(s) from earlier runs still need a decision (incorporate or decline) before review.`);
     await q.query(
@@ -330,6 +353,11 @@ export async function decide(
     if (!(REQUIRED_APPROVAL_ROLES as readonly string[]).includes(input.role)) throw fail(400, 'Unknown approval role.');
     if (!signer.roles.includes(input.role as any)) throw fail(403, `You do not have the ${input.role === 'qa' ? 'QA' : 'Approver'} role.`);
     if (v.submitted_by === signer.id) throw fail(403, 'You submitted this version, so you cannot also approve it. Someone else must review it.');
+    if (input.decision === 'approve') {
+      // Independent review: anyone who changed this version's text cannot approve it, whoever submitted it.
+      const edited = await q.query(`SELECT 1 FROM audit_events WHERE entity_type = 'version' AND entity_id = $1 AND actor_id = $2 AND action IN ('version.edited','redline.incorporated') LIMIT 1`, [versionId, signer.id]);
+      if (edited.length) throw fail(403, 'You edited this version, so you cannot also approve it. Someone else must review it.');
+    }
     if (input.decision === 'reject' && !input.comment?.trim()) throw fail(400, 'Say why you are rejecting it.');
     const round = v.review_round;
     const prior = await q.query('SELECT * FROM approvals WHERE version_id = $1 AND review_round = $2', [versionId, round]);
@@ -385,8 +413,8 @@ export interface CarriedRedlineOut extends CarriedRedline {
   disposition: null | { decision: string; note: string; decidedByName: string; decidedAt: string; versionId: string };
 }
 
-export async function carriedRedlines(q: Queryable, procedureId: string, draftContent: ProcedureContent, versionId?: string): Promise<CarriedRedlineOut[]> {
-  const runs = await q.query('SELECT id, run_no, version_no, content, dry_run FROM runs WHERE procedure_id = $1 ORDER BY run_no', [procedureId]);
+export async function carriedRedlines(q: Queryable, procedureId: string, draftContent: ProcedureContent, versionId?: string, undecided?: Set<string>): Promise<CarriedRedlineOut[]> {
+  const runs = await q.query(`SELECT id, run_no, version_no, content, dry_run FROM runs WHERE procedure_id = $1 AND EXISTS (SELECT 1 FROM run_events e WHERE e.run_id = runs.id AND e.type = 'redline_approved') ORDER BY run_no`, [procedureId]);
   if (!runs.length) return [];
   const dispositions = await q.query(
     `SELECT d.*, v.procedure_id FROM redline_dispositions d JOIN procedure_versions v ON v.id = d.version_id WHERE v.procedure_id = $1`,
@@ -399,9 +427,9 @@ export async function carriedRedlines(q: Queryable, procedureId: string, draftCo
     for (const r of state.redlines) {
       if (r.status !== 'approved' || r.lineType !== 'redline') continue;
       const d = dispositions.find((x) => x.redline_id === r.id);
-      if (d && d.version_id !== versionId) continue; // already decided in an earlier version
+      if (d && d.version_id !== versionId && !undecided?.has(r.id)) continue; // already decided in an earlier version
       const target = state.byKey.get(r.targetStepKey);
-      const carried: CarriedRedline = { redlineId: r.id, kind: r.kind, targetStepKey: r.targetStepKey, newStep: r.newStep };
+      const carried: CarriedRedline = { redlineId: r.id, kind: r.kind, targetStepKey: r.targetStepKey, newStep: r.newStep, baseStep: r.baseStep };
       const app = redlineApplicable(draftContent, carried);
       out.push({
         ...carried,
@@ -445,7 +473,8 @@ export async function dispositionRedline(
     if (input.decision === 'declined' && !input.note?.trim()) throw fail(400, 'Say why this redline is declined.');
     let newHash = v.content_hash;
     if (input.decision === 'incorporated' && input.apply) {
-      const next = applyRedlineToContent(v.content, r);
+      if (!r.applicable) throw fail(409, r.notApplicableReason ?? 'This redline cannot be applied to this draft.');
+      const next = applyRedlineToContent(v.content, r, all.slice(0, all.indexOf(r)));
       newHash = contentHash(next);
       await q.query(`UPDATE procedure_versions SET content = $1, content_hash = $2, updated_at = now() WHERE id = $3`, [JSON.stringify(next), newHash, versionId]);
     }

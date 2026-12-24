@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '../api.ts';
+import { api, openBlob } from '../api.ts';
 import { ROLE_LABELS, hasRole, useSession, useUser } from '../session.tsx';
 import { Badge, Button, Card, Empty, ErrorText, Field, Input, Loading, Modal, PageHeader, Table, cx, fmtBytes, fmtTime, runCode, tdCls } from '../ui.tsx';
 import { Code } from './Telemetry.tsx';
@@ -367,6 +367,8 @@ function IntegrityTab() {
 function BackupsTab() {
   const { config } = useSession();
   const qc = useQueryClient();
+  const [full, setFull] = useState(false);
+  const [fullErr, setFullErr] = useState<unknown>(null);
   const backups = useQuery({ queryKey: ['backups'], queryFn: () => api.get<any>('/api/admin/backups') });
   const run = useMutation({ mutationFn: () => api.post<{ file: string; bytes: number }>('/api/admin/backups'), onSuccess: () => qc.invalidateQueries({ queryKey: ['backups'] }) });
   const d = backups.data;
@@ -374,9 +376,14 @@ function BackupsTab() {
     <Card
       title="Backups"
       actions={
-        <Button size="sm" variant="primary" busy={run.isPending} onClick={() => run.mutate()} disabled={d?.dbKind === 'postgres'}>
-          Back up now
-        </Button>
+        <>
+          <Button size="sm" busy={full} onClick={() => (setFull(true), setFullErr(null), openBlob('/api/admin/backups/full.zip', `ingenium-full-${new Date().toISOString().slice(0, 10)}.zip`).catch(setFullErr).finally(() => setFull(false)))}>
+            {d?.dbKind === 'postgres' ? 'Download all files' : 'Download complete backup'}
+          </Button>
+          <Button size="sm" variant="primary" busy={run.isPending} onClick={() => run.mutate()} disabled={d?.dbKind === 'postgres'}>
+            Back up now
+          </Button>
+        </>
       }
     >
       <div className="space-y-3 text-sm text-slate-600">
@@ -386,8 +393,15 @@ function BackupsTab() {
           <p>This server uses a PostgreSQL server. Backups are made by the database's own tooling (the “backup” container in docker-compose.yml).</p>
         ) : (
           <p>
-            The embedded database is snapshotted automatically every {d?.everyHours ?? '—'} hours into <code>data/backups</code>. Photos are stored content-addressed in{' '}
-            <code>data/uploads</code> and never change, so copying that folder backs them up.
+            {d?.everyHours === 0 ? (
+              <b>Automatic backups are off.</b>
+            ) : (
+              <>
+                The database is backed up every {d?.everyHours ?? '—'} hours into <code>data/backups</code>, on this same computer and <b>without photos</b>. If this computer is lost, so are they.
+              </>
+            )}{' '}
+            Download a
+            complete backup (database, photos and files) regularly and keep it somewhere else. <code>npm run restore</code> turns it back into a working server.
           </p>
         )}
         {run.data && (
@@ -395,7 +409,7 @@ function BackupsTab() {
             Backup written: {run.data.file} ({fmtBytes(run.data.bytes)})
           </div>
         )}
-        <ErrorText error={run.error || backups.error} />
+        <ErrorText error={run.error || backups.error || fullErr} />
         {backups.isLoading ? (
           <Loading />
         ) : (d?.backups ?? []).length === 0 ? (

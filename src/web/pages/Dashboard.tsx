@@ -38,6 +38,21 @@ export function Dashboard() {
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
+          {d.waiting.length > 0 && (
+            <Card title={`Waiting for you (${d.waiting.length})`} padded={false}>
+              <ul className="divide-y divide-slate-100">
+                {d.waiting.map((w: any) => (
+                  <li key={w.runId + w.stepKey + w.kind}>
+                    <Link to={`/runs/${w.runId}?step=${encodeURIComponent(w.stepKey)}`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-4 py-2.5 text-sm hover:bg-slate-50">
+                      <span className="font-mono text-xs text-slate-500">{runCode(w.runNo)}</span>
+                      <span className="min-w-0 flex-1 text-slate-900">{w.text}</span>
+                      <span className="text-xs text-slate-500">{w.runTitle}</span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
           <Card title="Active runs" actions={<Link to="/runs" className="text-xs font-medium text-indigo-600 hover:underline">All runs →</Link>} padded={false}>
             {d.activeRuns.length === 0 ? (
               <div className="p-4">

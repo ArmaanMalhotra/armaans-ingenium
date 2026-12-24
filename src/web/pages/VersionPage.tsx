@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ProcedureContent } from '../../shared/schema.ts';
+import { ProcedureContent, stepNumbers } from '../../shared/schema.ts';
 import type { ContentDiff } from '../../shared/procedure.ts';
 import { api, ApiError } from '../api.ts';
 import { hasRole, useUser } from '../session.tsx';
@@ -21,6 +21,7 @@ interface VersionData {
   baseline: { id: string; versionNo: number } | null;
   diff: ContentDiff | null;
   carriedRedlines: CarriedRedline[];
+  requirementIds: string[];
 }
 
 type SaveState = 'saved' | 'dirty' | 'saving' | 'error' | 'invalid';
@@ -79,6 +80,8 @@ export function VersionPage() {
   const [saveError, setSaveError] = useState<string>('');
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
   const loadedFor = useRef<string>('');
+  const outdated = useRef<string>(''); // what the query still held when we last saved; never load it again
+  const base = useRef<string>(''); // the server content our edits are built on
   const latest = useRef<ProcedureContent | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saving = useRef<Promise<void> | null>(null);
@@ -87,9 +90,11 @@ export function VersionPage() {
     if (!v) return;
     // (Re)load content when the version changes or when the server content changed underneath us
     const tag = `${v.id}:${v.contentHash}:${v.status}`;
-    if (loadedFor.current === tag) return;
+    if (loadedFor.current === tag || outdated.current === tag) return;
     if (save === 'dirty' || save === 'saving') return; // don't clobber local edits
     loadedFor.current = tag;
+    base.current = v.contentHash;
+    outdated.current = '';
     setContent(v.content);
     latest.current = v.content;
   }, [v, save]);
@@ -110,8 +115,13 @@ export function VersionPage() {
     setSave('saving');
     const p = (async () => {
       try {
-        const r = await api.put<{ contentHash: string }>(`/api/versions/${id}/content`, { content: parsed.data });
+        const r = await api.put<{ contentHash: string }>(`/api/versions/${id}/content`, { content: parsed.data, baseHash: base.current });
+        const held = qc.getQueryData<any>(['version', id])?.version;
+        if (held && held.contentHash !== r.contentHash) outdated.current = `${held.id}:${held.contentHash}:${held.status}`;
         loadedFor.current = `${id}:${r.contentHash}:draft`;
+        base.current = r.contentHash;
+        // keep the cached copy in step, or the page would go back to the text it first loaded
+        qc.setQueryData<any>(['version', id], (d: any) => d && { ...d, version: { ...d.version, content: parsed.data, contentHash: r.contentHash } });
         // if more edits arrived while saving, stay dirty
         setSave(latest.current === c ? 'saved' : 'dirty');
         setSaveError('');
@@ -126,7 +136,7 @@ export function VersionPage() {
     saving.current = p;
     await p;
     saving.current = null;
-  }, [id]);
+  }, [id, qc]);
 
   const update = useCallback(
     (fn: (c: ProcedureContent) => ProcedureContent) => {
@@ -305,6 +315,8 @@ export function VersionPage() {
         </div>
       )}
 
+      {(isDraft || v.status === 'in_review') && <ContentNotes content={shown} known={data.requirementIds} />}
+
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0">
           {editing && content ? (
@@ -436,6 +448,34 @@ function StatusBar({ v, approvals, stepCount }: { v: VersionSummary; approvals: 
         </span>
       )}
       <span className="ml-auto text-slate-400">Updated {fmtAgo(v.updatedAt)}</span>
+    </div>
+  );
+}
+
+/** Things that are allowed but usually a mistake. Shown to the author and to the reviewers. */
+function ContentNotes({ content, known }: { content: ProcedureContent; known: string[] }) {
+  const nums = stepNumbers(content);
+  const steps = content.sections.flatMap((s) => s.steps);
+  const ids = new Set(known.map((k) => k.toLowerCase()));
+  const unknown = ids.size ? steps.flatMap((s) => (s.verifies ?? []).filter((r) => !ids.has(r.toLowerCase())).map((r) => `${r} (step ${nums.get(s.key)})`)) : [];
+  const unnamed = steps.flatMap((s) => s.inputs.filter((f) => (f.type === 'number' || f.type === 'calc') && !f.metric).map((f) => `${f.label} (step ${nums.get(s.key)})`));
+  const list = (l: string[]) => l.slice(0, 8).join(', ') + (l.length > 8 ? ` and ${l.length - 8} more` : '');
+  if (!unknown.length && !unnamed.length) return null;
+  return (
+    <div className="space-y-2">
+      {unknown.length > 0 && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          <b>Not in the requirement list:</b> {list(unknown)}. Check the spelling, or this test will not count for any requirement.
+        </div>
+      )}
+      {unnamed.length > 0 && (
+        <details className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-600">
+          <summary className="cursor-pointer">
+            {unnamed.length} measurement{unnamed.length === 1 ? ' has' : 's have'} no measurement name, so {unnamed.length === 1 ? 'it' : 'they'} will not be compared between runs.
+          </summary>
+          <p className="mt-1 text-xs">{list(unnamed)}. To follow a value through the test campaign, give the field a measurement name such as bus_voltage.</p>
+        </details>
+      )}
     </div>
   );
 }

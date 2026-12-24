@@ -1,10 +1,13 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Link, useParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '../api.ts';
+import { api, openBlob } from '../api.ts';
+import { addAnomalyFile } from '../files.ts';
+import { projectRun } from '../../shared/run.ts';
 import { hasRole, useUser } from '../session.tsx';
-import { Badge, Button, Card, ErrorText, Field, Loading, PageHeader, Select, StatusBadge, Textarea, cx, fmtTime, runCode } from '../ui.tsx';
+import { AttachmentImage, Badge, Button, Card, ErrorText, Field, Loading, PageHeader, Select, StatusBadge, Textarea, cx, fmtTime, runCode } from '../ui.tsx';
 import { DISPOSITION_LABELS } from './Anomalies.tsx';
+import { StartRunDialog } from './ProcedureDetail.tsx';
 
 const STAGES = ['open', 'investigating', 'dispositioned', 'closed'] as const;
 const STAGE_LABELS: Record<string, string> = { open: 'Open', investigating: 'Investigating', dispositioned: 'Dispositioned', closed: 'Closed' };
@@ -20,14 +23,27 @@ export function AnomalyDetail() {
   const { id } = useParams();
   const user = useUser();
   const qc = useQueryClient();
-  const nav = useNavigate();
   const data = useQuery({ queryKey: ['anomaly', id], queryFn: () => api.get<any>(`/api/anomalies/${id}`) });
   const [form, setForm] = useState({ description: '', rootCause: '', correctiveAction: '', disposition: '' });
   const [comment, setComment] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [retestIn, setRetestIn] = useState<{ procedureId: string; versions: any[]; phase?: any; equipment?: any[] } | null>(null);
+  const addFiles = useMutation({
+    mutationFn: async (files: File[]) => {
+      for (const f of files) await addAnomalyFile(id!, f);
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ['anomaly', id] }),
+  });
   const a = data.data?.anomaly;
 
+  // When the anomaly changes on the server, take the new text for boxes this person has not touched and keep what they typed.
+  const seen = useRef(form);
   useEffect(() => {
-    if (a) setForm({ description: a.description ?? '', rootCause: a.rootCause ?? '', correctiveAction: a.correctiveAction ?? '', disposition: a.disposition ?? '' });
+    if (!a) return;
+    const now = { description: a.description ?? '', rootCause: a.rootCause ?? '', correctiveAction: a.correctiveAction ?? '', disposition: a.disposition ?? '' };
+    const before = seen.current;
+    seen.current = now;
+    setForm((f) => Object.fromEntries(Object.entries(now).map(([k, v]) => [k, (f as any)[k] === (before as any)[k] ? v : (f as any)[k]])) as typeof f);
   }, [a?.id, a?.updatedAt]);
 
   const refresh = () => {
@@ -37,12 +53,18 @@ export function AnomalyDetail() {
     qc.invalidateQueries({ queryKey: ['units'] });
   };
   const update = useMutation({ mutationFn: (body: any) => api.patch(`/api/anomalies/${id}`, body), onSuccess: refresh });
+  const [pick, setPick] = useState('');
+  const procedures = useQuery({ queryKey: ['procedures'], queryFn: () => api.get<any[]>('/api/procedures'), enabled: !!a && !a.runId && a.status !== 'closed' });
   const retest = useMutation({
-    mutationFn: () => api.post<{ id: string }>(`/api/anomalies/${id}/retest`, {}),
-    onSuccess: (r) => {
-      refresh();
-      nav(`/runs/${r.id}`);
+    // Open the same dialog as any other run, so the retest records its instruments and phase too.
+    mutationFn: async () => {
+      if (!data.data!.anomaly.runId) return { procedureId: pick, versions: (await api.get<any>(`/api/procedures/${pick}`)).versions as any[] };
+      const run = await api.get<any>(`/api/runs/${data.data!.anomaly.runId}`);
+      const p = await api.get<any>(`/api/procedures/${run.run.procedureId}`);
+      const s = projectRun(run.content, run.events);
+      return { procedureId: run.run.procedureId as string, versions: p.versions as any[], phase: s.started?.phase, equipment: s.equipment };
     },
+    onSuccess: setRetestIn,
   });
 
   if (data.isLoading) return <Loading />;
@@ -58,17 +80,17 @@ export function AnomalyDetail() {
     form.correctiveAction !== (a.correctiveAction ?? '') ||
     (form.disposition || null) !== (a.disposition ?? null);
 
+  // Send only what this person changed, so an old page cannot put old text back.
+  const changedText = () => Object.fromEntries((['description', 'rootCause', 'correctiveAction'] as const).filter((k) => form[k] !== (a[k] ?? '')).map((k) => [k, form[k]]));
   const saveFields = () => {
-    const body: any = { description: form.description, rootCause: form.rootCause, correctiveAction: form.correctiveAction };
+    const body: any = changedText();
     if (canDisposition && (form.disposition || null) !== (a.disposition ?? null)) body.disposition = form.disposition || null;
     update.mutate(body);
   };
   const move = (to: string) => {
     const body: any = { status: to };
     if (dirty) {
-      body.description = form.description;
-      body.rootCause = form.rootCause;
-      body.correctiveAction = form.correctiveAction;
+      Object.assign(body, changedText());
       if (canDisposition && (form.disposition || null) !== (a.disposition ?? null)) body.disposition = form.disposition || null;
     }
     update.mutate(body);
@@ -76,7 +98,7 @@ export function AnomalyDetail() {
 
   const disposition = form.disposition || a.disposition;
   const needsRetest = disposition && NEEDS_RETEST.includes(disposition);
-  const retestPassed = a.retestRunStatus === 'completed' && a.retestRunResult === 'pass';
+  const retestPassed = a.retestRunStatus === 'completed' && a.retestRunResult === 'pass' && !a.retestRunDryRun;
   const stageIdx = STAGES.indexOf(a.status);
 
   return (
@@ -175,7 +197,12 @@ export function AnomalyDetail() {
             {!closed && user.roles.some((r) => r !== 'viewer') && (
               <div className="mt-4 space-y-2 border-t border-slate-100 pt-4">
                 <Textarea rows={2} placeholder="Add a comment…" value={comment} onChange={(e) => setComment(e.target.value)} />
-                <div className="flex justify-end">
+                <ErrorText error={addFiles.error} />
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <input ref={fileRef} type="file" multiple aria-label="Add photos or files" className="hidden" onChange={(e) => (e.target.files?.length && addFiles.mutate(Array.from(e.target.files)), (e.target.value = ''))} />
+                  <Button size="sm" busy={addFiles.isPending} onClick={() => fileRef.current?.click()}>
+                    📎 Add photos or files
+                  </Button>
                   <Button
                     size="sm"
                     variant="primary"
@@ -238,19 +265,36 @@ export function AnomalyDetail() {
                     </Link>
                     <StatusBadge status={a.retestRunStatus} />
                     {a.retestRunResult && <StatusBadge status={a.retestRunResult} />}
+                    {a.retestRunDryRun && <Badge color="purple">Dry run</Badge>}
                   </div>
-                  <p className="text-xs text-slate-500">{retestPassed ? 'Retest passed — QA can close this anomaly.' : 'The anomaly can be closed once this run completes with PASS.'}</p>
+                  <p className="text-xs text-slate-500">{retestPassed ? 'Retest passed — QA can close this anomaly.' : a.retestRunDryRun ? 'A dry run is practice. Closing needs a passing run for record.' : 'The anomaly can be closed once this run completes with PASS.'}</p>
                 </div>
               ) : (
                 <p className="text-sm text-slate-600">This disposition requires a passing retest before closure.</p>
               )}
-              {!closed && hasRole(user, 'conductor') && (!a.retestRunId || (a.retestRunStatus === 'completed' && a.retestRunResult !== 'pass') || a.retestRunStatus === 'aborted') && (
-                <Button className="mt-3 w-full" variant="primary" busy={retest.isPending} onClick={() => retest.mutate()} disabled={!a.runId}>
-                  Start retest run
-                </Button>
+              {!closed && hasRole(user, 'conductor') && (!a.retestRunId || a.retestRunDryRun || (a.retestRunStatus === 'completed' && a.retestRunResult !== 'pass') || a.retestRunStatus === 'aborted') && (
+                <div className="mt-3 space-y-2">
+                  {!a.runId && (
+                    <Field label="Procedure for the retest" hint="This anomaly was not found in a run, so choose what to run.">
+                      <Select value={pick} onChange={(e) => setPick(e.target.value)}>
+                        <option value="">Choose…</option>
+                        {(procedures.data ?? []).filter((p) => p.released).map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.number} {p.title}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                  )}
+                  <Button className="w-full" variant="primary" busy={retest.isPending} onClick={() => retest.mutate()} disabled={!a.runId && !pick}>
+                    Start retest run
+                  </Button>
+                </div>
               )}
-              {!a.runId && !a.retestRunId && <p className="mt-2 text-xs text-slate-500">Not linked to a run: start the retest from the procedure page with this unit selected.</p>}
               <ErrorText error={retest.error} />
+              {retestIn && (
+                <StartRunDialog open onClose={() => (setRetestIn(null), refresh())} procedureId={retestIn.procedureId} versions={retestIn.versions} retestOf={{ id: a.id, code: a.code, title: a.title, unitId: a.unitId, unitSerial: a.unitSerial, phase: retestIn.phase, equipment: retestIn.equipment }} />
+              )}
             </Card>
           )}
 
@@ -298,9 +342,14 @@ function describeEvent(e: any): ReactNode {
   const extras: ReactNode[] = [];
   if (d.disposition) extras.push(<span key="d">disposition <b>{DISPOSITION_LABELS[d.disposition] ?? d.disposition}</b></span>);
   if (d.severity && typeof d.severity === 'object') extras.push(<span key="s">severity {d.severity.from} → <b>{d.severity.to}</b></span>);
-  if (d.rootCause) extras.push(<span key="r">root cause recorded</span>);
-  if (d.correctiveAction) extras.push(<span key="c">corrective action recorded</span>);
-  if (d.description === true) extras.push(<span key="de">description edited</span>);
+  const text = (k: string, name: string, first: string) => {
+    if (!d[k] || e.type === 'opened') return;
+    const from = typeof d[k] === 'object' ? d[k].from : '';
+    extras.push(from ? <details key={k} className="inline-block align-top"><summary className="cursor-pointer">{name} changed</summary><span className="block whitespace-pre-wrap text-xs">Before: {from}</span></details> : <span key={k}>{name} {first}</span>);
+  };
+  text('rootCause', 'root cause', 'recorded');
+  text('correctiveAction', 'corrective action', 'recorded');
+  text('description', 'description', 'edited');
   if (d.title && e.type !== 'opened') extras.push(<span key="t">title changed</span>);
   const tail = extras.length ? (
     <span className="text-slate-500">
@@ -328,6 +377,12 @@ function describeEvent(e: any): ReactNode {
       return <>Updated{tail}</>;
     case 'comment':
       return <span className="whitespace-pre-wrap">💬 {d.text}</span>;
+    case 'attachment':
+      return (
+        <button className="text-left text-indigo-600 hover:underline" onClick={() => openBlob(`/api/attachments/${d.attachmentId}`, d.mime?.startsWith('image/') ? undefined : d.filename).catch(() => {})}>
+          {d.mime?.startsWith('image/') ? <AttachmentImage id={d.attachmentId} alt={d.filename} className="max-h-48 rounded-md ring-1 ring-slate-200" /> : `📄 ${d.filename}`}
+        </button>
+      );
     case 'retest_started':
       return (
         <>

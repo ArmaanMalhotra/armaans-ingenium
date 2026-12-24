@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { TDocumentDefinitions } from 'pdfmake/interfaces';
 import { config } from './config.ts';
 import type { Db } from './db.ts';
+import { printable } from './pdf-text.ts';
 import type { BackupInfo, Platform } from './platform.ts';
 
 const require = createRequire(import.meta.url);
@@ -21,6 +22,7 @@ function getPrinter() {
     const vfs: Record<string, string> = require('pdfmake/build/vfs_fonts.js');
     const f = (n: string) => Buffer.from(vfs[n], 'base64');
     printer = new PdfPrinter({
+      ...(config.pdfFont ? { Site: Object.fromEntries(['normal', 'bold', 'italics', 'bolditalics'].map((k) => [k, config.pdfFont])) } : {}),
       Roboto: { normal: f('Roboto-Regular.ttf'), bold: f('Roboto-Medium.ttf'), italics: f('Roboto-Italic.ttf'), bolditalics: f('Roboto-MediumItalic.ttf') },
     });
   }
@@ -64,7 +66,7 @@ export const nodePlatform: Platform = {
     },
   },
   renderPdf(def: TDocumentDefinitions) {
-    const doc = getPrinter().createPdfKitDocument(def);
+    const doc = getPrinter().createPdfKitDocument(config.pdfFont ? { ...def, defaultStyle: { ...def.defaultStyle, font: 'Site' } } : printable(def));
     return new Promise<Uint8Array>((resolve, reject) => {
       const chunks: Buffer[] = [];
       doc.on('data', (c: Buffer) => chunks.push(c));

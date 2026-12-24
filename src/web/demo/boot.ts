@@ -125,12 +125,13 @@ export async function simulateTeammate(runId: string, onDone?: (msg: string) => 
   const w = window as any;
   const db = w.__ingenium.db;
   const hub = w.__ingenium.hub;
-  const [{ rowToUser }, R, { projectRun, checkAction, currentValue }, { current }, { demoPng }] = await Promise.all([
+  const [{ rowToUser }, R, { projectRun, checkAction, currentValue }, { current }, { demoPng }, { evaluate }] = await Promise.all([
     import('../../server/auth.ts'),
     import('../../server/runs.ts'),
     import('../../shared/run.ts'),
     import('../../server/telemetry.ts'),
     import('../../server/png.ts'),
+    import('../../shared/limits.ts'),
   ]);
   const [row] = await db.query(`SELECT * FROM users WHERE email = 'operator2@example.org'`);
   const sam = rowToUser(row);
@@ -168,7 +169,8 @@ export async function simulateTeammate(runId: string, onDone?: (msg: string) => 
           let source: any;
           const live = f.channel ? current(f.channel) : undefined;
           if (f.type === 'number') {
-            if (live && typeof live.value === 'number') {
+            // The simulated transmitter is off most of the time; Sam only captures a reading taken while it is on.
+            if (live && typeof live.value === 'number' && evaluate(f, String(live.value)).state !== 'fail') {
               value = String(live.value);
               source = { kind: 'telemetry', name: live.source, channel: f.channel };
             } else if (f.nominal !== undefined) value = String(f.nominal);

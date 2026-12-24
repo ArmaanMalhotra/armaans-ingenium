@@ -1,13 +1,57 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { useQuery } from '@tanstack/react-query';
 import { api, newId, openBlob } from '../api.ts';
+import { addAnomalyFile } from '../files.ts';
+import type { EquipmentItem } from './Equipment.tsx';
 import { hasRole, useSession, useUser } from '../session.tsx';
-import { checkAction, type RedlineState, type StepState } from '../../shared/run.ts';
+import { checkAction, PHASE_LABELS, resultLabel, type RedlineState, type RunState, type StepState } from '../../shared/run.ts';
 import { describeLimits } from '../../shared/limits.ts';
 import { newKey, type Step } from '../../shared/schema.ts';
 import { Avatar, Badge, Button, Card, cx, ErrorText, Field, fmtTime, Input, Loading, Modal, ProgressBar, Select, SignatureDialog, StatusBadge, Textarea, runCode } from '../ui.tsx';
+import { HardwareLog } from './HardwareLog.tsx';
 import { StepCard } from './run/StepCard.tsx';
 import { useRun } from './run/useRun.ts';
+import type { Queued } from './run/outbox.ts';
+
+/** Actions made offline that are not in the record yet, so nobody assumes they are. */
+function OutboxNotice({ queue, userId, state, onDiscard }: { queue: Queued[]; userId: string; state: RunState; onDiscard: (id: string) => Promise<unknown> }) {
+  const refused = queue.filter((q) => q.refused && q.userId === userId);
+  const others = queue.filter((q) => q.userId !== userId);
+  if (!refused.length && !others.length) return null;
+  const describe = (q: Queued) => {
+    const a = q.action as any;
+    const st = state.byKey.get(a.stepKey ?? a.targetStepKey);
+    const what = a.type === 'value_recorded' ? `${st?.step.inputs.find((i) => i.key === a.inputKey)?.label ?? a.inputKey} = ${a.value}` : a.type === 'step_signed' ? 'sign-off' : a.type.replace(/_/g, ' ');
+    return `${st ? `Step ${st.number}: ` : ''}${what}`;
+  };
+  return (
+    <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900">
+      {refused.length > 0 && (
+        <>
+          <b>Not in the record:</b> the server refused {refused.length === 1 ? 'this action' : 'these actions'} made while offline.
+          <ul className="mt-2 space-y-2">
+            {refused.map((q) => (
+              <li key={q.clientEventId} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="min-w-0 flex-1">
+                  <span className="font-medium">{describe(q)}</span> <span className="text-red-700">({fmtTime(q.deviceTime, true)}) — {q.refused}</span>
+                </span>
+                <Button size="sm" onClick={() => onDiscard(q.clientEventId)}>
+                  Dismiss
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {others.length > 0 && (
+        <p className={refused.length ? 'mt-2' : ''}>
+          <b>{others.length} unsent action(s)</b> on this device were made by {[...new Set(others.map((q) => q.userName ?? 'an earlier user'))].join(', ')}. They will be sent when that person signs in here again.
+        </p>
+      )}
+    </div>
+  );
+}
 
 export function RunPage() {
   const { id = '' } = useParams();
@@ -24,9 +68,22 @@ export function RunPage() {
   const [pauseOpen, setPauseOpen] = useState(false);
   const [verify, setVerify] = useState<any>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [navOpen, setNavOpen] = useState(false);
+  const [addEquip, setAddEquip] = useState(false);
+  const found = useQuery({ queryKey: ['anomalies', 'run', run?.id], queryFn: () => api.get<any[]>(`/api/anomalies?runId=${run!.id}`), enabled: !!run, refetchInterval: 60_000 });
 
   // first open step = "current"
   const current = useMemo(() => state?.steps.find((s) => !s.deleted && (s.status === 'pending' || s.status === 'in_progress'))?.key ?? null, [state]);
+  // A link from the dashboard or a notice opens at the step it is about.
+  const [params] = useSearchParams();
+  const wanted = params.get('step');
+  const loaded = !!state;
+  useEffect(() => {
+    if (!loaded || !wanted || !state!.byKey.has(wanted)) return;
+    setFocus(wanted);
+    requestAnimationFrame(() => document.getElementById(`step-${wanted}`)?.scrollIntoView({ block: 'start' }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, wanted]);
   useEffect(() => {
     if (!focus && current) setFocus(current);
   }, [current, focus]);
@@ -55,6 +112,7 @@ export function RunPage() {
   const completeWhy = checkAction(state, { type: 'run_completed' }, user as any);
   const goTo = (key: string) => {
     setFocus(key);
+    setNavOpen(false);
     document.getElementById(`step-${key}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
@@ -62,7 +120,7 @@ export function RunPage() {
     <div className="space-y-4">
       {/* header */}
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-full sm:basis-0">
           <div className="flex flex-wrap items-center gap-1 text-xs text-slate-500">
             <Link to="/runs" className="hover:text-indigo-600">
               Runs
@@ -97,7 +155,7 @@ export function RunPage() {
           <div className="flex items-center gap-1.5 text-xs text-slate-500">
             <span className={cx('h-2 w-2 rounded-full', R.online ? 'bg-emerald-500' : 'bg-amber-500')} />
             {R.online ? 'Live' : 'Offline'}
-            {R.queue.length > 0 && <Badge color="amber">{R.queue.length} queued</Badge>}
+            {R.waiting.length > 0 && <Badge color="amber">{R.waiting.length} waiting to send</Badge>}
           </div>
           {others.length > 0 && (
             <div className="flex -space-x-2" title={others.map((p) => p.name).join(', ')}>
@@ -135,6 +193,8 @@ export function RunPage() {
         </div>
       </div>
 
+      <OutboxNotice queue={R.queue} userId={user.id} state={state} onDiscard={R.discard} />
+
       {state.status === 'paused' && (
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <b>Run paused:</b> {state.pausedReason}
@@ -146,15 +206,15 @@ export function RunPage() {
         </div>
       )}
       {closed && state.ended && (
-        <div className={cx('rounded-xl border px-4 py-3 text-sm', state.result === 'pass' ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : 'border-red-200 bg-red-50 text-red-900')}>
-          <b>{state.status === 'completed' ? `Completed — ${state.result?.toUpperCase()}` : 'Aborted'}</b> by {state.ended.name} on {fmtTime(state.ended.at)}.{' '}
+        <div className={cx('rounded-xl border px-4 py-3 text-sm', state.result === 'pass' && !c.deviations ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : state.result === 'pass' ? 'border-amber-300 bg-amber-50 text-amber-900' : state.result === 'incomplete' ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-red-200 bg-red-50 text-red-900')}>
+          <b>{state.status === 'completed' ? `Completed — ${resultLabel(state.result, c.deviations)}` : 'Aborted'}</b> by {state.ended.name} on {fmtTime(state.ended.at)}.{' '}
           {state.ended.comment || state.ended.reason}
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-[250px_minmax(0,1fr)] xl:grid-cols-[250px_minmax(0,1fr)_300px]">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-[250px_minmax(0,1fr)] xl:grid-cols-[250px_minmax(0,1fr)_300px]">
         {/* navigator */}
-        <aside className="lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
+        <aside className="sticky top-12 z-20 lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
           <Card padded={false}>
             <div className="border-b border-slate-100 px-3 py-3">
               <div className="flex items-center justify-between text-xs text-slate-500">
@@ -164,8 +224,18 @@ export function RunPage() {
                 {c.failed > 0 && <span className="text-red-600">{c.failed} failed</span>}
               </div>
               <ProgressBar className="mt-1.5" done={c.complete + c.skipped} failed={c.failed} total={c.total} />
+              <div className="mt-2 flex items-center gap-2">
+                <Button size="sm" className="lg:hidden" aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>
+                  {navOpen ? 'Hide steps' : 'All steps'}
+                </Button>
+                {current && (
+                  <Button size="sm" className="ml-auto lg:ml-0 lg:w-full" onClick={() => goTo(current)}>
+                    Next open step: {state.byKey.get(current)!.number}
+                  </Button>
+                )}
+              </div>
             </div>
-            <nav className="max-h-[50vh] overflow-y-auto py-1 lg:max-h-none">
+            <nav className={cx('max-h-[50vh] overflow-y-auto py-1 lg:block lg:max-h-none', !navOpen && 'hidden')}>
               {sections.map((sec, si) => (
                 <div key={sec.key} className="py-1">
                   <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
@@ -220,6 +290,7 @@ export function RunPage() {
                   onFocus={() => focus !== s.key && setFocus(s.key)}
                   onRedline={(kind, st) => setRedline({ kind, st })}
                   onAnomaly={(st) => setAnomalyFor(st)}
+                  anomalies={(found.data ?? []).filter((a) => a.stepKey === s.key)}
                   setError={R.setError}
                 />
               ))}
@@ -267,20 +338,44 @@ export function RunPage() {
               )}
               {run.unitName && <Row k="Unit">{run.unitName}</Row>}
               <Row k="Deviations">{c.deviations}</Row>
+              {state.started?.phase && <Row k="Phase">{PHASE_LABELS[state.started.phase]}</Row>}
+              {state.started?.baseline && (
+                <Row k="Compared with">
+                  <Link to={`/runs/${state.started.baseline.runId}`} className="text-indigo-600 hover:underline">
+                    {runCode(state.started.baseline.runNo)}
+                  </Link>
+                </Row>
+              )}
             </dl>
-            {state.started?.equipment?.length ? (
+            {
               <div className="mt-3 border-t border-slate-100 pt-3">
-                <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-400">Equipment</div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">Equipment</span>
+                  {!closed && hasRole(user, 'operator', 'conductor', 'qa') && (
+                    <Button size="sm" onClick={() => setAddEquip(true)}>
+                      Add
+                    </Button>
+                  )}
+                </div>
+                {!state.equipment.length && (
+                  <p className={cx('text-xs', !run.dryRun && content.sections.some((x) => x.steps.some((t) => t.inputs.some((f) => f.type === 'number'))) ? 'rounded bg-amber-50 px-2 py-1 text-amber-900' : 'text-slate-500')}>No test equipment is listed, so the report cannot show what measured these values.</p>
+                )}
                 <ul className="space-y-1 text-xs text-slate-600">
-                  {state.started.equipment.map((e, i) => (
+                  {state.equipment.map((e, i) => (
                     <li key={i}>
                       {e.name} <span className="font-mono text-slate-400">{e.id}</span>
                       {e.calDue && <span className="text-slate-400"> · cal due {e.calDue}</span>}
+                      {e.addedBy && <span className="text-slate-400"> · added by {e.addedBy}, {fmtTime(e.addedAt)}</span>}
+                      {e.calOverride && (
+                        <div className="text-amber-700">
+                          Out of calibration, accepted by {e.calOverrideBy}: “{e.calOverride}”
+                        </div>
+                      )}
                     </li>
                   ))}
                 </ul>
               </div>
-            ) : null}
+            }
             <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-100 pt-3">
               <Button size="sm" onClick={() => setAnomalyFor('run')}>
                 Open anomaly
@@ -290,6 +385,7 @@ export function RunPage() {
               </Link>
             </div>
           </Card>
+          {run.unitId && !run.dryRun && <HardwareLog unitId={run.unitId} runId={run.id} compact />}
           <RunComments state={state} submit={R.submit} closed={closed} setError={R.setError} />
         </aside>
       </div>
@@ -310,10 +406,12 @@ export function RunPage() {
           onClose={() => setAnomalyFor(null)}
           onCreated={(a) => {
             setAnomalyFor(null);
+            void found.refetch();
             setToast(`${a.code} opened.`);
           }}
         />
       )}
+      {addEquip && <AddEquipment dryRun={run.dryRun} listed={state.equipment.map((e) => e.equipmentId)} onClose={() => setAddEquip(false)} submit={R.submit} />}
       <CloseDialog kind={closeKind} onClose={() => setCloseKind(null)} submit={R.submit} result={state.counts.failed || state.deviations.length ? 'review' : 'pass'} />
       <PauseDialog open={pauseOpen} onClose={() => setPauseOpen(false)} submit={R.submit} />
       <Modal open={!!verify} onClose={() => setVerify(null)} title="Record integrity check">
@@ -350,6 +448,122 @@ function Row({ k, children }: { k: string; children: React.ReactNode }) {
   );
 }
 
+/** What a redline changes, with the old text beside the new, so an approver sees what they agree to. */
+function StepChange({ before, after }: { before?: Step; after: Step }) {
+  const line = (f: Step['inputs'][number]) => `${f.label}${describeLimits(f) ? ` (${describeLimits(f)})` : ''}${f.formula ? ` = ${f.formula}` : ''}`;
+  const rows: { was?: string; now?: string }[] = [];
+  if (!before) rows.push({ now: after.title }, ...(after.body ? [{ now: after.body }] : []), ...after.inputs.map((f) => ({ now: '• ' + line(f) })));
+  else {
+    if (before.title !== after.title) rows.push({ was: before.title, now: after.title });
+    if (before.body !== after.body) rows.push({ was: before.body, now: after.body });
+    for (const f of after.inputs) {
+      const old = before.inputs.find((x) => x.key === f.key);
+      if (!old) rows.push({ now: '• ' + line(f) });
+      else if (line(old) !== line(f)) rows.push({ was: '• ' + line(old), now: '• ' + line(f) });
+    }
+    for (const f of before.inputs) if (!after.inputs.some((x) => x.key === f.key)) rows.push({ was: '• ' + line(f) });
+    if (JSON.stringify(before.signoffs) !== JSON.stringify(after.signoffs)) rows.push({ was: 'Signed by ' + before.signoffs.map((x) => x.label || x.role).join(', '), now: 'Signed by ' + after.signoffs.map((x) => x.label || x.role).join(', ') });
+    if (!rows.length) rows.push({ now: 'Only the settings of the step change (callouts, hold point or measurement names).' });
+  }
+  return (
+    <div className="space-y-1.5 rounded border border-slate-200 bg-slate-50 p-2 text-xs">
+      {rows.map((r, i) => (
+        <div key={i} className="whitespace-pre-line">
+          {r.was && <div className="text-red-700 line-through decoration-red-300">{r.was}</div>}
+          {r.now && <div className={before ? 'text-emerald-800' : 'text-slate-700'}>{r.now}</div>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AddEquipment({ dryRun, listed, onClose, submit }: { dryRun: boolean; listed: (string | undefined)[]; onClose: () => void; submit: any }) {
+  const user = useUser();
+  const registry = useQuery({ queryKey: ['equipment'], queryFn: () => api.get<EquipmentItem[]>('/api/equipment') });
+  const [f, setF] = useState({ pick: '', name: '', id: '', calDue: '', why: '', email: '', password: '' });
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF((s) => ({ ...s, [k]: e.target.value }));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  const item = registry.data?.find((x) => x.id === f.pick);
+  const typed = f.pick === 'typed';
+  const overdue = !dryRun && (item ? item.cal === 'expired' || item.cal === 'unknown' : typed && !!f.calDue && f.calDue < new Date().toISOString().slice(0, 10));
+  const isQa = hasRole(user, 'qa');
+  const ready = (item || (typed && f.name.trim())) && (!overdue || (f.why.trim() && (isQa || (f.email && f.password))));
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Add test equipment to this run"
+      footer={
+        <>
+          <Button onClick={onClose}>Cancel</Button>
+          <Button
+            variant="primary"
+            busy={busy}
+            disabled={!ready}
+            onClick={async () => {
+              setBusy(true);
+              setErr(null);
+              try {
+                const e = item ? { equipmentId: item.id, name: item.name, id: item.assetId, calDue: item.calDue } : { name: f.name.trim(), id: f.id.trim(), calDue: f.calDue };
+                await submit({ type: 'equipment_added', equipment: [{ ...e, ...(overdue ? { calOverride: f.why.trim() } : {}) }] }, { online: true, ...(overdue && !isQa ? { signAs: { email: f.email.trim(), password: f.password } } : {}) });
+                onClose();
+              } catch (x) {
+                setErr(x);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Add to the run
+          </Button>
+        </>
+      }
+    >
+      <Field label="Instrument" hint="The record shows that it was added during the run, by whom and when.">
+        <Select value={f.pick} onChange={set('pick')}>
+          <option value="">Choose from the equipment list</option>
+          {(registry.data ?? [])
+            .filter((x) => !x.retired && !listed.includes(x.id))
+            .map((x) => (
+              <option key={x.id} value={x.id}>
+                {x.assetId} — {x.name}
+                {x.cal === 'expired' ? ' (calibration expired)' : x.cal === 'unknown' ? ' (no calibration date)' : ''}
+              </option>
+            ))}
+          <option value="typed">Not on the list: type it in</option>
+        </Select>
+      </Field>
+      {typed && (
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="Name or model">
+            <Input value={f.name} onChange={set('name')} />
+          </Field>
+          <Field label="Asset ID">
+            <Input value={f.id} onChange={set('id')} />
+          </Field>
+          <Field label="Calibration due">
+            <Input type="date" value={f.calDue} onChange={set('calDue')} />
+          </Field>
+        </div>
+      )}
+      {overdue && (
+        <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          <p>This instrument is not in calibration. Use another one, or have QA accept it.</p>
+          <Input aria-label="Why it is acceptable" placeholder="QA: why is it acceptable to use? (goes in the record)" value={f.why} onChange={set('why')} />
+          {!isQa && (
+            <div className="grid gap-2 sm:grid-cols-2">
+              <Input aria-label="QA email" type="email" autoComplete="off" placeholder="QA email" value={f.email} onChange={set('email')} />
+              <Input aria-label="QA password" type="password" autoComplete="new-password" placeholder="QA password" value={f.password} onChange={set('password')} />
+            </div>
+          )}
+        </div>
+      )}
+      <ErrorText error={err} />
+    </Modal>
+  );
+}
+
 function RedlinesPanel({ redlines, state, user, submit, setError }: { redlines: RedlineState[]; state: any; user: any; submit: any; setError: (e: unknown) => void }) {
   const [sign, setSign] = useState<RedlineState | null>(null);
   const [signErr, setSignErr] = useState<unknown>(null);
@@ -378,17 +592,7 @@ function RedlinesPanel({ redlines, state, user, submit, setError }: { redlines: 
                 <StatusBadge status={r.status} />
               </div>
               <p className="text-slate-600">“{r.reason}”</p>
-              {r.newStep && (
-                <div className="rounded border border-slate-200 bg-slate-50 p-2 text-xs text-slate-700">
-                  <div className="font-semibold">{r.newStep.title}</div>
-                  <div className="line-clamp-3 whitespace-pre-line">{r.newStep.body}</div>
-                  {r.newStep.inputs.map((i) => (
-                    <div key={i.key} className="text-slate-500">
-                      • {i.label} {describeLimits(i)}
-                    </div>
-                  ))}
-                </div>
-              )}
+              {r.newStep && <StepChange before={r.kind === 'modify' ? (r.baseStep ?? target?.step) : undefined} after={r.newStep} />}
               <div className="text-xs text-slate-500">
                 Proposed by {r.proposedBy.name} · {fmtTime(r.proposedBy.at)}
               </div>
@@ -537,11 +741,12 @@ function RedlineDialog({ kind, st, onClose, submit }: { kind: 'modify' | 'add' |
                 <div key={f.key} className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 p-2 sm:grid-cols-6">
                   <Input className="col-span-2" value={f.label} onChange={(e) => setInput(i, { label: e.target.value })} placeholder="Label" />
                   <Select value={f.type} onChange={(e) => setInput(i, { type: e.target.value, ...(e.target.value === 'select' && !f.options?.length ? { options: ['Yes', 'No'] } : {}) })}>
-                    {['number', 'text', 'checkbox', 'select', 'photo'].map((t) => (
+                    {/* a calculated field can only be written in the procedure editor */}
+                    {['number', 'text', 'checkbox', 'select', 'photo', ...(f.type === 'calc' || f.type === 'timer' ? [f.type] : [])].map((t) => (
                       <option key={t}>{t}</option>
                     ))}
                   </Select>
-                  {f.type === 'number' ? (
+                  {f.type === 'number' || f.type === 'calc' || f.type === 'timer' ? (
                     <>
                       <Input placeholder="min" defaultValue={f.min ?? ''} onChange={(e) => setInput(i, { min: num(e.target.value) })} />
                       <Input placeholder="max" defaultValue={f.max ?? ''} onChange={(e) => setInput(i, { max: num(e.target.value) })} />
@@ -572,6 +777,8 @@ function AnomalyDialog({ runId, st, onClose, onCreated }: { runId: string; st: S
   const [title, setTitle] = useState(st ? `Step ${st.number}: ` : '');
   const [description, setDescription] = useState('');
   const [severity, setSeverity] = useState('major');
+  const [files, setFiles] = useState<File[]>([]);
+  const [opened, setOpened] = useState<any>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   return (
@@ -589,7 +796,13 @@ function AnomalyDialog({ runId, st, onClose, onCreated }: { runId: string; st: S
             onClick={async () => {
               setBusy(true);
               try {
-                const a = await api.post('/api/anomalies', { title, description, severity, runId, stepKey: st?.key ?? null, stepNumber: st?.number ?? null });
+                // If a photo fails to upload, the second try only sends what is left.
+                const a = opened ?? (await api.post<any>('/api/anomalies', { title, description, severity, runId, stepKey: st?.key ?? null, stepNumber: st?.number ?? null }));
+                setOpened(a);
+                for (const f of files) {
+                  await addAnomalyFile(a.id, f);
+                  setFiles((l) => l.filter((x) => x !== f));
+                }
                 onCreated(a);
               } catch (e) {
                 setErr(e);
@@ -608,6 +821,9 @@ function AnomalyDialog({ runId, st, onClose, onCreated }: { runId: string; st: S
       </Field>
       <Field label="Description">
         <Textarea rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
+      </Field>
+      <Field label="Photos or files (optional)">
+        <input type="file" multiple aria-label="Photos or files" className="text-sm" onChange={(e) => setFiles(Array.from(e.target.files ?? []))} />
       </Field>
       <Field label="Severity" hint="Critical puts the unit on hold automatically.">
         <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>

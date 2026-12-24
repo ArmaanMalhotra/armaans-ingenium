@@ -4,7 +4,7 @@
 // invalid actions before they are written; the browser uses the same code to
 // render the run and to grey out buttons, so both always agree.
 import { z } from 'zod';
-import {
+import { Equipment, TIMER_UNITS,
   Step,
   type InputField,
   type ProcedureContent,
@@ -13,7 +13,8 @@ import {
   type SignoffRole,
   stepNumbers,
 } from './schema.ts';
-import { evaluate, type Evaluation } from './limits.ts';
+import { evaluate, parseNumber, type Baseline, type Evaluation } from './limits.ts';
+import { calculate, checkFormula } from './formula.ts';
 
 // ---------------------------------------------------------------------------
 // Actions a client can submit (validated with zod on the server)
@@ -22,6 +23,8 @@ const key = z.string().min(1).max(64);
 const text = (max = 2000) => z.string().trim().min(1, 'This field is required').max(max);
 
 export const DISPOSITIONS = ['use_as_is', 'retest', 'rework', 'stop_test', 'other'] as const;
+/** The others say the value is not acceptable, so they never let a step be signed as good. */
+export const ACCEPTING_DISPOSITIONS: readonly string[] = ['use_as_is', 'other'];
 export const DISPOSITION_LABELS: Record<(typeof DISPOSITIONS)[number], string> = {
   use_as_is: 'Use as is (accepted with justification)',
   retest: 'Retest',
@@ -80,6 +83,8 @@ export const ActionSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('redline_approved'), redlineId: z.string().uuid() }),
   z.object({ type: z.literal('redline_rejected'), redlineId: z.string().uuid(), reason: text(500) }),
+  /** An instrument that was brought in, or left out, after the start. */
+  z.object({ type: z.literal('equipment_added'), equipment: z.array(Equipment).min(1).max(10) }),
   z.object({ type: z.literal('run_paused'), reason: text(500) }),
   z.object({ type: z.literal('run_resumed') }),
   z.object({ type: z.literal('run_completed'), comment: z.string().trim().max(2000).optional() }),
@@ -92,6 +97,10 @@ export type ActionType = Action['type'];
 export const REAUTH_ACTIONS: ReadonlySet<ActionType> = new Set(['run_completed', 'run_aborted', 'redline_approved']);
 export function needsReauth(action: Action, state: RunState): boolean {
   if (REAUTH_ACTIONS.has(action.type)) return true;
+  if (action.type === 'step_skipped') {
+    const st = state.byKey.get(action.stepKey);
+    return !!st && isQaGate(st.step);
+  }
   if (action.type === 'step_signed') {
     const st = state.byKey.get(action.stepKey);
     const slot = st?.step.signoffs.find((s) => s.key === action.slotKey);
@@ -99,6 +108,14 @@ export function needsReauth(action: Action, state: RunState): boolean {
   }
   return false;
 }
+
+/** A hold point that QA has to release. Skipping one is itself a QA decision. */
+export function isQaGate(step: Step): boolean {
+  return step.holdPoint && step.signoffs.some((s) => s.role === 'qa');
+}
+
+/** Result rules for new runs. 2: a run in which no step was completed is "incomplete", not a pass. */
+export const RESULT_RULES = 2;
 
 export function signatureMeaning(role: SignoffRole): string {
   switch (role) {
@@ -121,9 +138,30 @@ export interface RunStartedPayload {
   versionNo: number;
   contentHash: string;
   unitSerial: string;
+  /** Absent in records made before it was added. */
+  unitId?: string | null;
   dryRun: boolean;
-  equipment: { name: string; id: string; calDue: string }[];
+  equipment: { name: string; id: string; calDue: string; equipmentId?: string; calOverride?: string; calOverrideBy?: string }[];
+  /** Which result rules apply (absent = 1). Stored so old records always re-evaluate the same way. */
+  rules?: number;
+  /** Where in the campaign this run sits, e.g. "baseline" or "post_vibe". */
+  phase?: Phase;
+  /** Values from the run this one is compared with, copied in at the start so they can never drift. */
+  baseline?: { runId: string; runNo: number; values: Record<string, Baseline> };
 }
+
+export const PHASES = ['baseline', 'pre_vibe', 'post_vibe', 'tvac_hot', 'tvac_cold', 'post_tvac', 'final', 'other'] as const;
+export type Phase = (typeof PHASES)[number];
+export const PHASE_LABELS: Record<Phase, string> = {
+  baseline: 'Baseline',
+  pre_vibe: 'Before vibration',
+  post_vibe: 'After vibration',
+  tvac_hot: 'TVAC hot',
+  tvac_cold: 'TVAC cold',
+  post_tvac: 'After TVAC',
+  final: 'Final / pre-ship',
+  other: 'Other',
+};
 
 export interface RunEvent {
   seq: number;
@@ -189,6 +227,8 @@ export interface Attempt {
   deviations: DeviationRec[];
   outcome: OutcomeRec | null;
   repeatReason?: string;
+  /** Earlier attempts only: the step as it read then, because a later redline may have changed it. */
+  step?: Step;
 }
 
 export type StepStatus = 'pending' | 'in_progress' | 'complete' | 'skipped' | 'failed' | 'deleted';
@@ -208,12 +248,15 @@ export interface StepState {
   previousAttempts: Attempt[];
   status: StepStatus;
   evaluations: Record<string, Evaluation>;
-  unresolvedFailures: string[]; // input keys that are out of limits without a deviation
+  unresolvedFailures: string[]; // input keys that are out of limits and not accepted by a deviation
+  priorFailure: boolean; // an earlier attempt failed and none has passed since
   comments: CommentRec[];
 }
 
 export interface RedlineApproval extends Who {
   role: 'conductor' | 'qa';
+  /** Both roles, when the approver holds both. */
+  roles?: ('conductor' | 'qa')[];
 }
 export interface RedlineState {
   id: string;
@@ -221,6 +264,8 @@ export interface RedlineState {
   lineType: 'redline' | 'blueline';
   targetStepKey: string;
   newStep?: Step;
+  /** The step as it was just before an approved change was applied. */
+  baseStep?: Step;
   reason: string;
   proposedBy: Who;
   approvals: RedlineApproval[];
@@ -232,9 +277,11 @@ export interface RedlineState {
 export interface RunState {
   status: RunStatus;
   started?: Who & RunStartedPayload;
+  /** Instruments listed at the start and added since. */
+  equipment: (RunStartedPayload['equipment'][number] & { addedBy?: string; addedAt?: string })[];
   pausedReason?: string;
   ended?: Who & { comment?: string; reason?: string };
-  result: 'pass' | 'fail' | 'aborted' | null;
+  result: 'pass' | 'fail' | 'incomplete' | 'aborted' | null;
   steps: StepState[];
   byKey: Map<string, StepState>;
   redlines: RedlineState[];
@@ -267,6 +314,7 @@ export function projectRun(content: ProcedureContent, events: RunEvent[]): RunSt
   }
 
   const redlines: RedlineState[] = [];
+  const equipment: RunState['equipment'] = [];
   const redlineById = new Map<string, RedlineState>();
   const comments: CommentRec[] = [];
   let status: RunStatus = 'in_progress';
@@ -284,6 +332,7 @@ export function projectRun(content: ProcedureContent, events: RunEvent[]): RunSt
     switch (ev.type) {
       case 'run_started':
         started = { ...who(ev), ...(p as RunStartedPayload) };
+        equipment.push(...(p.equipment ?? []));
         break;
       case 'value_recorded':
         if (st) (st.attempt.values[p.inputKey] ??= []).push({ ...who(ev), value: p.value, reason: p.reason, source: p.source });
@@ -312,13 +361,13 @@ export function projectRun(content: ProcedureContent, events: RunEvent[]): RunSt
         break;
       case 'step_repeated':
         if (st) {
-          st.previousAttempts.push(st.attempt);
+          st.previousAttempts.push({ ...st.attempt, step: st.step });
           st.attempt = { ...emptyAttempt(), repeatReason: p.reason };
         }
         break;
       case 'deviation_recorded':
         if (st) {
-          const cur = currentValue(st.attempt, p.inputKey);
+          const cur = effectiveValue(st.step, st.attempt, p.inputKey);
           st.attempt.deviations.push({
             ...who(ev),
             inputKey: p.inputKey,
@@ -332,6 +381,9 @@ export function projectRun(content: ProcedureContent, events: RunEvent[]): RunSt
       case 'comment_added':
         if (st) st.comments.push({ ...who(ev), stepKey: st.key, text: p.text });
         else comments.push({ ...who(ev), text: p.text });
+        break;
+      case 'equipment_added':
+        equipment.push(...(p.equipment as RunState['equipment']).map((e) => ({ ...e, addedBy: ev.actorName, addedAt: ev.serverTime })));
         break;
       case 'redline_proposed': {
         const r: RedlineState = {
@@ -354,12 +406,19 @@ export function projectRun(content: ProcedureContent, events: RunEvent[]): RunSt
         const r = redlineById.get(p.redlineId);
         if (!r || r.status !== 'proposed') break;
         const role = (ev.payload.role ?? 'conductor') as 'conductor' | 'qa';
-        r.approvals.push({ ...who(ev), role });
+        r.approvals.push({ ...who(ev), role, ...(Array.isArray(p.roles) ? { roles: p.roles } : {}) });
         if (redlineFullyApproved(r)) {
+          // Show the roles as they ended up being used.
+          const twice = r.approvals.length === 2 && r.approvals[0].role === r.approvals[1].role;
+          if (twice) {
+            const flexible = r.approvals.find((a) => (a.roles?.length ?? 0) > 1);
+            if (flexible) flexible.role = flexible.role === 'qa' ? 'conductor' : 'qa';
+          }
+          r.baseStep = byKey.get(r.targetStepKey)?.step;
           r.status = 'approved';
           r.approvedSeq = ev.seq;
           clearPending(byKey, r);
-          applyRedline(r, byKey, order);
+          applyRedline(r, byKey, order, started?.rules ?? 1);
         }
         break;
       }
@@ -406,8 +465,9 @@ export function projectRun(content: ProcedureContent, events: RunEvent[]): RunSt
   const steps = order.map((k) => byKey.get(k)!);
   const deviations: RunState['deviations'] = [];
   for (const s of steps) {
-    finaliseStep(s);
-    for (const a of [...s.previousAttempts, s.attempt]) for (const d of a.deviations) deviations.push({ ...d, stepKey: s.key, stepNumber: s.number });
+    finaliseStep(s, started?.baseline?.values);
+    const seen = new Set<number>(); // a deviation can be carried over when a redline splits an attempt
+    for (const a of [...s.previousAttempts, s.attempt]) for (const d of a.deviations) if (!seen.has(d.seq) && seen.add(d.seq)) deviations.push({ ...d, stepKey: s.key, stepNumber: s.number });
   }
 
   const live = steps.filter((s) => !s.deleted);
@@ -423,9 +483,13 @@ export function projectRun(content: ProcedureContent, events: RunEvent[]): RunSt
 
   let result: RunState['result'] = null;
   if (aborted) result = 'aborted';
-  else if (status === 'completed') result = counts.failed > 0 ? 'fail' : 'pass';
+  else if (status === 'completed') {
+    // A step skipped after it failed is still a failure: work may go on, but the run did not pass.
+    if (counts.failed > 0 || ((started?.rules ?? 1) >= 2 && live.some((s) => s.status === 'skipped' && s.priorFailure))) result = 'fail';
+    else result = (started?.rules ?? 1) >= 2 && counts.complete === 0 ? 'incomplete' : 'pass';
+  }
 
-  return { status, started, pausedReason, ended, result, steps, byKey, redlines, redlineById, comments, deviations, counts, lastSeq };
+  return { status, started, equipment, pausedReason, ended, result, steps, byKey, redlines, redlineById, comments, deviations, counts, lastSeq };
 }
 
 function newStepState(step: Step, sectionKey: string, number: string, origin: StepState['origin']): StepState {
@@ -442,27 +506,62 @@ function newStepState(step: Step, sectionKey: string, number: string, origin: St
     status: 'pending',
     evaluations: {},
     unresolvedFailures: [],
+    priorFailure: false,
     comments: [],
   };
 }
 
 export function redlineFullyApproved(r: Pick<RedlineState, 'approvals'>): boolean {
   // Two-person rule: a Test Conductor AND a QA approval, from two different people.
-  const c = r.approvals.filter((a) => a.role === 'conductor');
-  const q = r.approvals.filter((a) => a.role === 'qa');
-  return c.some((ca) => q.some((qa) => qa.id !== ca.id));
+  // Someone who holds both roles counts as whichever one the other person cannot fill.
+  const can = (a: RedlineApproval, role: 'conductor' | 'qa') => a.role === role || !!a.roles?.includes(role);
+  return r.approvals.some((ca) => can(ca, 'conductor') && r.approvals.some((qa) => qa.id !== ca.id && can(qa, 'qa')));
 }
+/** What an approval record says about the roles a person could have signed in. */
+export const approvalRoles = (actor: Actor) => (['conductor', 'qa'] as const).filter((x) => actor.roles.includes(x));
 
 function clearPending(byKey: Map<string, StepState>, r: RedlineState) {
   const t = byKey.get(r.targetStepKey);
   if (t) t.pendingRedlineIds = t.pendingRedlineIds.filter((id) => id !== r.id);
 }
 
-function applyRedline(r: RedlineState, byKey: Map<string, StepState>, order: string[]) {
+/**
+ * A redline changed the step while it was being worked. Entries still mean the same thing only
+ * if their field is unchanged, so anything recorded against a changed field (another unit, type,
+ * formula...) stays with the old text as an earlier attempt, and has to be entered again.
+ */
+function splitAttempt(st: StepState, next: Step, reason: string) {
+  const old = st.step;
+  const a = st.attempt;
+  const def = (s: Step, k: string, ...parts: (keyof InputField)[]) => {
+    const f = s.inputs.find((x) => x.key === k);
+    return f && JSON.stringify(parts.map((p) => f[p] ?? null));
+  };
+  const meaning = ['type', 'unit', 'formula', 'options', 'metric'] as const;
+  // A tick, a choice or a photo answers the words beside it, so new words need a new answer.
+  const words = (k: string) => (['checkbox', 'select', 'photo'].includes(old.inputs.find((x) => x.key === k)?.type ?? '') ? (['label'] as const) : []);
+  const keeps = (k: string) => def(old, k, ...meaning, ...words(k)) === def(next, k, ...meaning, ...words(k));
+  const used = (k: string): string[] => {
+    const f = old.inputs.find((x) => x.key === k);
+    const refs = f?.type === 'calc' ? checkFormula(f.formula ?? '') : null;
+    return [k, ...(refs && 'refs' in refs ? refs.refs : [])];
+  };
+  const values = Object.fromEntries(Object.entries(a.values).filter(([k]) => keeps(k)));
+  const attachments = a.attachments.filter((x) => !x.inputKey || keeps(x.inputKey));
+  // Accepting a value was a judgement against one limit, so a new limit needs a new judgement.
+  const deviations = a.deviations.filter((d) => used(d.inputKey).every(keeps) && def(old, d.inputKey, 'min', 'max', 'expected', 'maxShiftPct') === def(next, d.inputKey, 'min', 'max', 'expected', 'maxShiftPct'));
+  const calcChanged = old.inputs.some((f) => f.type === 'calc' && !keeps(f.key) && effectiveValue(old, a, f.key));
+  if (!calcChanged && Object.keys(values).length === Object.keys(a.values).length && attachments.length === a.attachments.length && deviations.length === a.deviations.length) return;
+  st.previousAttempts.push({ ...a, attachments: a.attachments.filter((x) => !attachments.includes(x)), step: old });
+  st.attempt = { ...emptyAttempt(), values, attachments, deviations, repeatReason: `step changed by redline: ${reason}` };
+}
+
+function applyRedline(r: RedlineState, byKey: Map<string, StepState>, order: string[], rules: number) {
   const target = byKey.get(r.targetStepKey);
   if (!target) return;
   if (r.kind === 'modify' && r.newStep) {
     target.originalStep ??= target.step;
+    if (rules >= 2) splitAttempt(target, r.newStep, r.reason);
     target.step = { ...r.newStep, key: target.key };
     target.redlineId = r.id;
   } else if (r.kind === 'delete') {
@@ -497,7 +596,47 @@ export function currentValue(attempt: Attempt, inputKey: string): ValueRec | und
   return h && h.length ? h[h.length - 1] : undefined;
 }
 
-function finaliseStep(s: StepState) {
+/** The value of any field: the last one recorded, or for a calculated field the result of its formula. */
+export function effectiveValue(step: Step, attempt: Attempt, inputKey: string, memo = new Map<string, ValueRec | undefined>()): ValueRec | undefined {
+  // each field is worked out once, or a chain of formulas that use each other twice would double the work every time
+  if (!memo.has(inputKey)) memo.set(inputKey, workOut(step, attempt, inputKey, memo));
+  return memo.get(inputKey);
+}
+function workOut(step: Step, attempt: Attempt, inputKey: string, memo: Map<string, ValueRec | undefined>): ValueRec | undefined {
+  const f = step.inputs.find((i) => i.key === inputKey);
+  if (f?.type === 'timer') return timerValue(f, attempt);
+  if (f?.type !== 'calc') return currentValue(attempt, inputKey);
+  const refs = checkFormula(f.formula ?? '');
+  if (!('refs' in refs)) return undefined;
+  const at = step.inputs.indexOf(f);
+  const used = new Map<string, ValueRec | undefined>();
+  for (const k of refs.refs) {
+    const i = step.inputs.findIndex((x) => x.key === k);
+    const usable = i >= 0 && (step.inputs[i].type === 'number' || (step.inputs[i].type === 'calc' && i < at));
+    used.set(k, usable ? effectiveValue(step, attempt, k, memo) : undefined);
+  }
+  const r = calculate(f.formula!, (k) => (used.get(k) ? parseNumber(used.get(k)!.value) : null));
+  if (!r) return undefined;
+  // attributed to whoever recorded the latest number it depends on
+  const last = [...used.values()].filter((x) => !!x).sort((a, b) => b!.seq - a!.seq)[0]!;
+  return { id: last.id, name: last.name, at: last.at, seq: last.seq, value: 'value' in r ? String(r.value) : 'error' };
+}
+
+/** When the timer was last started, if it is still running. */
+export function timerRunning(attempt: Attempt, inputKey: string): ValueRec | undefined {
+  const last = currentValue(attempt, inputKey);
+  return last?.value === 'start' ? last : undefined;
+}
+function timerValue(f: InputField, attempt: Attempt): ValueRec | undefined {
+  const h = attempt.values[f.key] ?? [];
+  const stop = h[h.length - 1];
+  const start = h[h.length - 2];
+  if (stop?.value !== 'stop' || start?.value !== 'start') return undefined;
+  const ms = Date.parse(stop.at) - Date.parse(start.at);
+  return { ...stop, value: String(Number((ms / (TIMER_UNITS[f.unit ?? 'min'] ?? 60_000)).toFixed(4))) };
+}
+
+function finaliseStep(s: StepState, baselines?: Record<string, Baseline>) {
   const a = s.attempt;
   s.evaluations = {};
   s.unresolvedFailures = [];
@@ -507,21 +646,47 @@ function finaliseStep(s: StepState) {
       s.evaluations[f.key] = has ? { state: 'recorded' } : { state: 'empty' };
       continue;
     }
-    const cur = currentValue(a, f.key);
-    const ev = evaluate(f, cur?.value);
+    const cur = effectiveValue(s.step, a, f.key);
+    const ev = evaluate(f, cur?.value, f.metric && baselines && Object.hasOwn(baselines, f.metric) ? baselines[f.metric] : undefined);
     s.evaluations[f.key] = ev;
     if (ev.state === 'fail' && !hasMatchingDeviation(a, f.key, cur)) s.unresolvedFailures.push(f.key);
+  }
+  s.priorFailure = false;
+  for (const p of s.previousAttempts) {
+    const as = p.step ?? s.step;
+    if (attemptFailed(as, p, baselines)) s.priorFailure = true;
+    else if (as.signoffs.length && as.signoffs.every((so) => p.signatures[so.key])) s.priorFailure = false; // passed since
   }
   if (s.deleted) s.status = 'deleted';
   else if (a.outcome) s.status = a.outcome.type;
   else if (s.step.signoffs.length > 0 && s.step.signoffs.every((so) => a.signatures[so.key])) s.status = 'complete';
   else if (Object.keys(a.values).length || a.attachments.length || Object.keys(a.signatures).length) s.status = 'in_progress';
   else s.status = 'pending';
+  if (s.status === 'complete') s.priorFailure = false;
 }
+
+const evaluateIn = (step: Step, a: Attempt, f: InputField, baselines?: Record<string, Baseline>) =>
+  evaluate(f, effectiveValue(step, a, f.key)?.value, f.metric && baselines && Object.hasOwn(baselines, f.metric) ? baselines[f.metric] : undefined);
+
+/** Did this attempt end badly: marked failed, or left with a value out of limits that nobody accepted? */
+export function attemptFailed(step: Step, a: Attempt, baselines?: Record<string, Baseline>): boolean {
+  if (a.outcome?.type === 'failed') return true;
+  return step.inputs.some((f) => f.type !== 'photo' && evaluateIn(step, a, f, baselines).state === 'fail' && !hasMatchingDeviation(a, f.key, effectiveValue(step, a, f.key)));
+}
+
+/** Deleting a step is not a way to make a failure go away. */
+const failureBlocks = (st: StepState) =>
+  st.unresolvedFailures.length
+    ? 'A value in this step is out of limits. Accept it with a deviation, or mark the step failed.'
+    : st.priorFailure
+      ? 'The last attempt at this step failed. Repeat it until it passes, or mark it failed.'
+      : null;
 
 function hasMatchingDeviation(a: Attempt, inputKey: string, cur: ValueRec | undefined): boolean {
   if (!cur) return false;
-  return a.deviations.some((d) => d.inputKey === inputKey && d.seq > cur.seq);
+  // The latest decision counts: "use as is" can follow "rework", and the other way round.
+  const last = a.deviations.filter((d) => d.inputKey === inputKey && d.seq > cur.seq).pop();
+  return !!last && ACCEPTING_DISPOSITIONS.includes(last.disposition);
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +701,12 @@ export interface Actor {
 const EXEC_ROLES: Role[] = ['operator', 'conductor', 'qa'];
 const has = (actor: Actor, ...roles: Role[]) => roles.some((r) => actor.roles.includes(r));
 
+/** Taking away the field that failed would take the failure away with it. New limits are fine: they are judged again. */
+function droppedFailure(st: StepState, next: Step): string | null {
+  const gone = st.unresolvedFailures.map((k) => st.step.inputs.find((f) => f.key === k)!).find((f) => next.inputs.find((x) => x.key === f.key)?.type !== f.type);
+  return gone ? `“${gone.label}” is out of limits, so a change cannot remove it. Accept it with a deviation, or mark the step failed first.` : null;
+}
+
 export function blockingHoldPoint(state: RunState, stepKey: string): StepState | null {
   for (const s of state.steps) {
     if (s.key === stepKey) return null;
@@ -548,19 +719,23 @@ export function blockingHoldPoint(state: RunState, stepKey: string): StepState |
 export function checkAction(state: RunState, action: Action, actor: Actor, allStepKeys?: Set<string>): string | null {
   if (state.status === 'completed' || state.status === 'aborted') return 'This run is closed. Its record can no longer be changed.';
   const isRunControl = action.type === 'run_paused' || action.type === 'run_resumed' || action.type === 'run_completed' || action.type === 'run_aborted';
-  if (!isRunControl && action.type !== 'comment_added' && state.status === 'paused') return `The run is paused (${state.pausedReason ?? 'no reason given'}). Resume it first.`;
+  // The clock keeps going whatever happens to the run, so a running timer can always be stopped.
+  const stopsTimer = action.type === 'value_recorded' && action.value === 'stop' && !!state.byKey.get(action.stepKey) && !!timerRunning(state.byKey.get(action.stepKey)!.attempt, action.inputKey);
+  if (!isRunControl && action.type !== 'comment_added' && action.type !== 'equipment_added' && !stopsTimer && state.status === 'paused') return `The run is paused (${state.pausedReason ?? 'no reason given'}). Resume it first.`;
 
   switch (action.type) {
     case 'value_recorded':
     case 'attachment_added':
     case 'step_signed': {
-      const allowed = action.type === 'step_signed' ? EXEC_ROLES : [...EXEC_ROLES, 'instrument' as Role];
-      if (!has(actor, ...allowed)) return 'You need the Operator, Test Conductor or QA role to work steps.';
       const st = state.byKey.get(action.stepKey);
+      // An Approver may fill an Approver sign-off, and nothing else on the step.
+      const approverSlot = action.type === 'step_signed' && st?.step.signoffs.find((s) => s.key === action.slotKey)?.role === 'approver';
+      const allowed: Role[] = action.type === 'step_signed' ? (approverSlot ? [...EXEC_ROLES, 'approver'] : EXEC_ROLES) : [...EXEC_ROLES, 'instrument'];
+      if (!has(actor, ...allowed)) return 'You need the Operator, Test Conductor or QA role to work steps.';
       if (!st) return 'Unknown step.';
       const stepErr = stepWorkable(state, st);
-      if (stepErr) return stepErr;
-      if (action.type === 'value_recorded') return checkValue(st, action);
+      if (stepErr && !(stopsTimer && !st.deleted)) return stepErr;
+      if (action.type === 'value_recorded') return checkValue(st, action, actor);
       if (action.type === 'attachment_added') {
         if (Object.keys(st.attempt.signatures).length) return 'This step has already been signed. Repeat the step to add evidence.';
         if (action.inputKey) {
@@ -572,12 +747,14 @@ export function checkAction(state: RunState, action: Action, actor: Actor, allSt
       return checkSign(st, action.slotKey, actor);
     }
     case 'step_skipped': {
-      if (!has(actor, 'conductor')) return 'Only a Test Conductor can skip a step.';
       const st = state.byKey.get(action.stepKey);
       if (!st) return 'Unknown step.';
+      if (isQaGate(st.step)) {
+        if (!has(actor, 'qa')) return 'This is a QA hold point. Only QA can waive it (QA can sign on this device).';
+      } else if (!has(actor, 'conductor')) return 'Only a Test Conductor can skip a step.';
       if (st.deleted) return 'This step was deleted by a redline.';
       if (st.status === 'complete' || st.status === 'skipped' || st.status === 'failed') return 'This step is already closed. Repeat it first.';
-      return null;
+      return st.unresolvedFailures.length ? failureBlocks(st) : null;
     }
     case 'step_failed': {
       if (!has(actor, 'conductor', 'qa')) return 'Only a Test Conductor or QA can mark a step failed.';
@@ -617,8 +794,13 @@ export function checkAction(state: RunState, action: Action, actor: Actor, allSt
       if (action.kind === 'modify' || action.kind === 'delete') {
         if (target.status === 'complete' || target.status === 'skipped' || target.status === 'failed')
           return 'That step is already closed. Repeat it first, or add a new step after it.';
+        if (Object.keys(target.attempt.signatures).length)
+          return 'Someone has already signed that step. Repeat it first, so their signature stays with the text they signed.';
         if (target.pendingRedlineIds.some((id) => state.redlineById.get(id)?.kind !== 'add'))
           return 'That step already has a change waiting for approval.';
+        if (action.kind === 'delete' && failureBlocks(target)) return failureBlocks(target);
+        const dropped = action.kind === 'modify' && action.newStep ? droppedFailure(target, action.newStep) : null;
+        if (dropped) return dropped;
       }
       if ((action.kind === 'modify' || action.kind === 'add') && !action.newStep) return 'A redline that adds or changes a step needs the new step content.';
       if (action.kind === 'add' && action.newStep) {
@@ -628,11 +810,24 @@ export function checkAction(state: RunState, action: Action, actor: Actor, allSt
       }
       return null;
     }
+    case 'equipment_added': {
+      if (!has(actor, ...EXEC_ROLES)) return 'Only an Operator, a Test Conductor or QA can add test equipment.';
+      const twice = action.equipment.find((e) => e.equipmentId && state.equipment.some((x) => x.equipmentId === e.equipmentId));
+      if (twice) return `${twice.name} is already listed on this run.`;
+      if (action.equipment.some((e) => e.calOverride) && !has(actor, 'qa')) return 'Only QA can accept equipment that is out of calibration.';
+      return null;
+    }
     case 'redline_approved': {
       if (!has(actor, 'conductor', 'qa')) return 'Only a Test Conductor or QA can approve a redline.';
       const r = state.redlineById.get(action.redlineId);
       if (!r) return 'Unknown redline.';
       if (r.status !== 'proposed') return `This redline is already ${r.status}.`;
+      const t = state.byKey.get(r.targetStepKey);
+      // things may have moved on since it was proposed
+      if (t && r.kind !== 'add' && (t.deleted || t.status === 'complete' || t.status === 'skipped' || t.status === 'failed')) return 'That step has been closed since. Reject this redline, or repeat the step first.';
+      if (t && r.kind === 'delete' && failureBlocks(t)) return failureBlocks(t);
+      const dropped = t && r.kind === 'modify' && r.newStep ? droppedFailure(t, r.newStep) : null;
+      if (dropped) return dropped;
       if (r.approvals.some((a) => a.id === actor.id)) return 'You have already approved this redline. A second person must approve it.';
       const role = redlineApprovalRole(r, actor);
       if (!role) return 'This redline already has your role’s approval. It now needs the other role (Test Conductor or QA) from a different person.';
@@ -674,6 +869,9 @@ export function redlineApprovalRole(r: RedlineState, actor: Actor): 'conductor' 
   const canQ = actor.roles.includes('qa');
   if (!hasQ && canQ) return 'qa';
   if (!hasC && canC) return 'conductor';
+  const other = (role: 'conductor' | 'qa') => r.approvals.some((a) => a.id !== actor.id && a.roles?.includes(role));
+  if (canQ && other('conductor')) return 'qa';
+  if (canC && other('qa')) return 'conductor';
   return null;
 }
 
@@ -688,16 +886,28 @@ export function stepWorkable(state: RunState, st: StepState): string | null {
   return null;
 }
 
-function checkValue(st: StepState, action: Extract<Action, { type: 'value_recorded' }>): string | null {
+function checkValue(st: StepState, action: Extract<Action, { type: 'value_recorded' }>, actor: Actor): string | null {
   const f = st.step.inputs.find((i) => i.key === action.inputKey);
   if (!f) return 'Unknown field.';
+  const scripted = actor.roles.includes('instrument');
+  if (scripted && f.type === 'checkbox') return 'A checkbox is a person’s confirmation. Scripts and instruments cannot tick it.';
   if (f.type === 'photo') return 'Photos are attached, not typed.';
+  if (f.type === 'calc') return 'This value is calculated from the other fields.';
   if (Object.keys(st.attempt.signatures).length) return 'This step has already been signed. Repeat the step to change its values.';
+  const cur = currentValue(st.attempt, f.key);
+  if (f.type === 'timer') {
+    if (scripted) return 'A person starts and stops a timer.';
+    if (action.value !== 'start' && action.value !== 'stop') return 'Use Start and Stop for a timer.';
+    if (action.value === 'stop') return cur?.value === 'start' ? null : 'The timer is not running.';
+    if (cur?.value === 'start') return 'The timer is already running.';
+    return cur && !action.reason ? 'Timing again needs a reason (the first time stays in the record).' : null;
+  }
   const ev = evaluate(f, action.value);
   if (ev.state === 'invalid') return ev.message;
-  const cur = currentValue(st.attempt, f.key);
   if (cur) {
-    if (cur.value === action.value) return 'That value is already recorded.';
+    // A second reading that gives the same number is still a second reading.
+    if (cur.value === action.value && !action.reason) return 'That value is already recorded. If you measured again, give a reason.';
+    if (scripted && cur.id !== actor.id) return 'Someone else recorded this value. A script or instrument cannot replace it; a person can correct it with a reason.';
     if (!action.reason) return 'Changing a recorded value needs a reason (the original value stays in the record).';
   } else if (action.value.trim() === '') {
     return 'Enter a value.';
@@ -730,11 +940,17 @@ function checkSign(st: StepState, slotKey: string, actor: Actor): string | null 
   if (missing.length) return `Fill in required fields first: ${missing.join(', ')}.`;
   if (st.unresolvedFailures.length) {
     const labels = st.unresolvedFailures.map((k) => st.step.inputs.find((i) => i.key === k)?.label ?? k);
-    return `Out of limits: ${labels.join(', ')}. Re-measure, or record a deviation with a disposition before signing.`;
+    return `Out of limits: ${labels.join(', ')}. ${st.attempt.deviations.some((d) => st.unresolvedFailures.includes(d.inputKey)) ? 'The disposition was not to accept it. Repeat the step, or mark it failed.' : 'Re-measure, or record a deviation with a disposition before signing.'}`;
   }
   return null;
 }
 
 export function inputByKey(step: Step, k: string): InputField | undefined {
   return step.inputs.find((i) => i.key === k);
+}
+
+/** "PASS with 1 deviation": a pass that rests on an accepted out-of-limit value has to say so. */
+export function resultLabel(result: string | null | undefined, deviations: number): string {
+  const r = (result ?? '').replace('_', ' ').toUpperCase();
+  return result === 'pass' && deviations ? `${r} with ${deviations} deviation${deviations === 1 ? '' : 's'}` : r;
 }

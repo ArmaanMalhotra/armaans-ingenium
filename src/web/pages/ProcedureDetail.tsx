@@ -1,3 +1,5 @@
+import type { EquipmentItem } from './Equipment.tsx';
+import { PHASES, PHASE_LABELS, type Phase } from '../../shared/run.ts';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -74,6 +76,7 @@ export interface RunSummary {
 }
 
 interface ProcedureData {
+  redlinesNotReleased: { runNo: number; runId: string; step: string; reason: string }[];
   procedure: { id: string; number: string; title: string; description: string; createdByName: string; createdAt: string };
   versions: VersionSummary[];
   runs: RunSummary[];
@@ -99,7 +102,7 @@ export function ProcedureDetail() {
 
   if (q.isLoading) return <Loading />;
   if (q.error || !q.data) return <ErrorText error={q.error ?? 'Not found'} />;
-  const { procedure: p, versions, runs } = q.data;
+  const { procedure: p, versions, runs, redlinesNotReleased: missing } = q.data;
   const released = versions.find((v) => v.status === 'released');
   const open = versions.find((v) => v.status === 'draft' || v.status === 'in_review');
   const isAuthor = hasRole(user, 'author');
@@ -172,6 +175,27 @@ export function ProcedureDetail() {
             <p className="whitespace-pre-wrap text-sm text-slate-700">{p.description}</p>
           </Card>
         )
+      )}
+
+      {missing.length > 0 && released && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <b>
+            {missing.length} approved change{missing.length === 1 ? ' is' : 's are'} not in v{released.versionNo}.
+          </b>{' '}
+          Anyone who runs it now gets the old text. {open ? `Finish v${open.versionNo}` : 'Start a new revision'} to bring {missing.length === 1 ? 'it' : 'them'} in.
+          <ul className="mt-1 list-disc pl-5 text-xs">
+            {missing.slice(0, 6).map((r, i) => (
+              <li key={i}>
+                Step {r.step}: {r.reason} (
+                <Link to={`/runs/${r.runId}`} className="underline">
+                  {runCode(r.runNo)}
+                </Link>
+                )
+              </li>
+            ))}
+            {missing.length > 6 && <li>and {missing.length - 6} more</li>}
+          </ul>
+        </div>
       )}
 
       <Card title="Versions" padded={false}>
@@ -268,7 +292,7 @@ export function ProcedureDetail() {
         )}
       </Card>
 
-      <StartRunDialog open={startOpen} onClose={() => setStartOpen(false)} procedureId={id} versions={versions} />
+      <StartRunDialog open={startOpen} onClose={() => setStartOpen(false)} procedureId={id} versions={versions} missing={missing.length} />
     </div>
   );
 }
@@ -315,6 +339,8 @@ interface UnitOption {
 }
 
 interface EquipRow {
+  equipmentId?: string;
+  calOverride?: string;
   name: string;
   id: string;
   calDue: string;
@@ -326,11 +352,17 @@ export function StartRunDialog({
   onClose,
   procedureId,
   versions,
+  retestOf,
+  missing = 0,
 }: {
   open: boolean;
   onClose: () => void;
   procedureId: string;
   versions: VersionSummary[];
+  /** The run re-tests this anomaly, on the same unit. */
+  retestOf?: { id: string; code: string; title: string; unitId: string | null; unitSerial: string | null; phase?: Phase; equipment?: EquipRow[] };
+  /** Approved redlines that the released version does not have. */
+  missing?: number;
 }) {
   const nav = useNavigate();
   const qc = useQueryClient();
@@ -343,16 +375,39 @@ export function StartRunDialog({
   const [title, setTitle] = useState('');
   const [dryRun, setDryRun] = useState(false);
   const [equipment, setEquipment] = useState<EquipRow[]>([]);
+  const [phase, setPhase] = useState<Phase | ''>('');
+  const [baseline, setBaseline] = useState('auto');
+  const [qa, setQa] = useState({ email: '', password: '' });
+  const user = useUser();
   const units = useQuery({ queryKey: ['units'], queryFn: () => api.get<UnitOption[]>('/api/units'), enabled: open });
+  const registry = useQuery({ queryKey: ['equipment'], queryFn: () => api.get<EquipmentItem[]>('/api/equipment'), enabled: open });
+  const unitRuns = useQuery({ queryKey: ['unit', unitId], queryFn: () => api.get<any>(`/api/units/${unitId}`), enabled: open && unitMode === 'list' && !!unitId });
+  const comparable = ((unitId && unitRuns.data?.runs) || []).filter((r: any) => r.status === 'completed' && !r.dry_run);
+  const autoBaseline = comparable.filter((r: any) => r.phase === 'baseline' && r.result === 'pass').sort((a: any, b: any) => b.run_no - a.run_no)[0];
+  // Does this procedure have a limit that only works with a baseline?
+  const needsBaseline = useQuery({
+    queryKey: ['version-shift', versionId],
+    queryFn: async () => {
+      const v = await api.get<any>(`/api/versions/${versionId}`);
+      const fields = ((v.version?.content ?? v.content)?.sections ?? []).flatMap((s: any) => s.steps.flatMap((t: any) => t.inputs));
+      return { shift: fields.some((f: any) => f.maxShiftPct !== undefined), numbers: fields.some((f: any) => f.type === 'number') };
+    },
+    enabled: open && !!versionId,
+  });
+  const noBaseline = needsBaseline.data?.shift && phase !== 'baseline' && (baseline === 'none' || (baseline === 'auto' && !autoBaseline));
 
   useEffect(() => {
     if (open) {
       setVersionId(released?.id ?? versions[0]?.id ?? '');
-      setUnitId('');
+      setUnitId(retestOf?.unitId ?? '');
       setSerial('');
-      setTitle('');
+      setTitle(retestOf ? `Retest for ${retestOf.code}: ${retestOf.title}`.slice(0, 200) : '');
+      setQa({ email: '', password: '' });
       setDryRun(!released);
-      setEquipment([]);
+      // A retest normally repeats the same setup. The calibration of each instrument is checked again.
+      setEquipment((retestOf?.equipment ?? []).map(({ equipmentId, name, id, calDue }) => ({ equipmentId, name, id, calDue })));
+      setPhase(retestOf?.phase ?? '');
+      setBaseline('auto');
       setUnitMode('list');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -369,8 +424,14 @@ export function StartRunDialog({
         title: title.trim() || undefined,
         unitId: unitMode === 'list' && unitId ? unitId : undefined,
         unitSerial: unitMode === 'free' ? serial.trim() : '',
-        equipment: equipment.filter((e) => e.name.trim()).map((e) => ({ name: e.name.trim(), id: e.id.trim(), calDue: e.calDue.trim() })),
+        equipment: equipment
+          .filter((e) => e.name.trim())
+          .map((e) => ({ name: e.name.trim(), id: e.id.trim(), calDue: e.calDue.trim(), equipmentId: e.equipmentId, calOverride: e.calOverride?.trim() || undefined })),
+        phase: phase || undefined,
+        baselineRunId: baseline === 'auto' ? undefined : baseline === 'none' ? null : baseline,
         dryRun: effectiveDry,
+        retestOf: retestOf?.id,
+        qa: !hasRole(user, 'qa') && qa.email.trim() && qa.password ? { email: qa.email.trim(), password: qa.password } : undefined,
       }),
     onSuccess: (r) => {
       qc.invalidateQueries({ queryKey: ['procedure', procedureId] });
@@ -387,7 +448,7 @@ export function StartRunDialog({
     <Modal
       open={open}
       onClose={onClose}
-      title="Start a run"
+      title={retestOf ? `Start a retest for ${retestOf.code}` : 'Start a run'}
       wide
       footer={
         <>
@@ -412,6 +473,11 @@ export function StartRunDialog({
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. EM unit — post-rework retest" />
         </Field>
       </div>
+      {missing > 0 && !forcedDry && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          {missing} approved change{missing === 1 ? ' from an earlier run is' : 's from earlier runs are'} not in this version yet. They are listed on the procedure page.
+        </div>
+      )}
       {forcedDry && (
         <div className="rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-sm text-purple-900">
           v{chosen?.versionNo} is <b>{chosen?.status.replace('_', ' ')}</b>, not released. It can only be run as a <b>dry run</b> (to rehearse or validate the procedure); dry
@@ -422,12 +488,12 @@ export function StartRunDialog({
       <div>
         <div className="mb-1 flex items-center justify-between">
           <span className="text-sm font-medium text-slate-700">Unit under test</span>
-          <button className="text-xs text-indigo-600 hover:underline" onClick={() => setUnitMode(unitMode === 'list' ? 'free' : 'list')}>
+          {!retestOf?.unitId && <button className="text-xs text-indigo-600 hover:underline" onClick={() => (setUnitMode(unitMode === 'list' ? 'free' : 'list'), setUnitId(''), setBaseline('auto'))}>
             {unitMode === 'list' ? 'Type a serial number instead' : 'Pick from tracked hardware'}
-          </button>
+          </button>}
         </div>
         {unitMode === 'list' ? (
-          <Select value={unitId} onChange={(e) => setUnitId(e.target.value)}>
+          <Select value={unitId} disabled={!!retestOf?.unitId} onChange={(e) => (setUnitId(e.target.value), setBaseline('auto'))}>
             <option value="">— No specific unit —</option>
             {(units.data ?? [])
               .filter((u) => u.status !== 'scrapped')
@@ -444,35 +510,99 @@ export function StartRunDialog({
         <p className="mt-1 text-xs text-slate-500">Linking a tracked unit adds this run to its configuration history.</p>
       </div>
 
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field label="Test phase (optional)" hint="Mark the first good functional test as the baseline.">
+          <Select value={phase} onChange={(e) => setPhase(e.target.value as Phase | '')}>
+            <option value="">— Not set —</option>
+            {PHASES.map((p) => (
+              <option key={p} value={p}>
+                {PHASE_LABELS[p]}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        {unitMode === 'list' && unitId && (
+          <Field label="Compare measurements with">
+            <Select value={baseline} onChange={(e) => setBaseline(e.target.value)}>
+              <option value="auto">{autoBaseline ? `Latest baseline (${runCode(autoBaseline.run_no)})` : 'Latest baseline (this unit has none yet)'}</option>
+              {comparable.map((r: any) => (
+                <option key={r.id} value={r.id}>
+                  {runCode(r.run_no)} — {r.title}
+                </option>
+              ))}
+              <option value="none">Nothing</option>
+            </Select>
+          </Field>
+        )}
+      </div>
+      {noBaseline && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          This procedure limits how far some values may move from the baseline, and there is no baseline to compare with. Those limits will not be checked.
+        </div>
+      )}
+
       <div>
-        <div className="mb-1 flex items-center justify-between">
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
           <span className="text-sm font-medium text-slate-700">Test equipment</span>
-          <Button size="sm" variant="ghost" onClick={() => setEquipment([...equipment, { name: '', id: '', calDue: '' }])}>
-            + Add equipment
-          </Button>
+          <span className="flex items-center gap-1">
+            {(registry.data ?? []).some((r) => !r.retired) && (
+              <Select
+                className="w-auto max-w-64 py-1 text-xs"
+                aria-label="Add from the equipment list"
+                value=""
+                onChange={(ev) => {
+                  const r = registry.data!.find((x) => x.id === ev.target.value);
+                  if (r) setEquipment([...equipment, { equipmentId: r.id, name: r.name, id: r.assetId, calDue: r.calDue }]);
+                }}
+              >
+                <option value="">+ Add from the list…</option>
+                {registry
+                  .data!.filter((r) => !r.retired && !equipment.some((e) => e.equipmentId === r.id))
+                  .map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.assetId} — {r.name}
+                      {r.cal === 'expired' ? ' (calibration expired)' : r.cal === 'unknown' ? ' (no calibration date)' : ''}
+                    </option>
+                  ))}
+              </Select>
+            )}
+            <Button size="sm" variant="ghost" onClick={() => setEquipment([...equipment, { name: '', id: '', calDue: '' }])}>
+              + Type one in
+            </Button>
+          </span>
         </div>
         {equipment.length === 0 ? (
-          <p className="text-xs text-slate-500">Record the instruments used (with calibration due dates) so the report shows traceability.</p>
+          <p className={needsBaseline.data?.numbers && !effectiveDry ? 'rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900' : 'text-xs text-slate-500'}>{needsBaseline.data?.numbers && !effectiveDry ? 'This procedure records measurements. List the instruments, or the report cannot show what measured them. You can also add them during the run.' : 'List the instruments, so the report shows what was used and when its calibration ran out.'}</p>
         ) : (
           <div className="space-y-2">
             {equipment.map((e, i) => {
-              const overdue = e.calDue && e.calDue < today;
+              const listed = e.equipmentId ? registry.data?.find((r) => r.id === e.equipmentId) : undefined;
+              const overdue = listed ? listed.cal === 'expired' || listed.cal === 'unknown' : !!e.calDue && e.calDue < today;
               const set = (patch: Partial<EquipRow>) => setEquipment(equipment.map((x, j) => (j === i ? { ...x, ...patch } : x)));
               return (
                 <div key={i} className="grid grid-cols-12 items-center gap-2">
-                  <Input className="col-span-12 sm:col-span-5" placeholder="Name / model" value={e.name} onChange={(ev) => set({ name: ev.target.value })} />
-                  <Input className="col-span-5 sm:col-span-3" placeholder="Asset ID" value={e.id} onChange={(ev) => set({ id: ev.target.value })} />
+                  <Input className="col-span-12 sm:col-span-5" placeholder="Name / model" disabled={!!listed} value={e.name} onChange={(ev) => set({ name: ev.target.value })} />
+                  <Input className="col-span-5 sm:col-span-3" placeholder="Asset ID" disabled={!!listed} value={e.id} onChange={(ev) => set({ id: ev.target.value })} />
                   <Input
                     className={`col-span-5 sm:col-span-3 ${overdue ? 'ring-red-400' : ''}`}
                     type="date"
                     title="Calibration due"
+                    disabled={!!listed}
                     value={e.calDue}
                     onChange={(ev) => set({ calDue: ev.target.value })}
                   />
                   <button className="col-span-2 text-sm text-slate-400 hover:text-red-600 sm:col-span-1" onClick={() => setEquipment(equipment.filter((_, j) => j !== i))} aria-label="Remove">
                     ✕
                   </button>
-                  {overdue && <div className="col-span-12 -mt-1 text-xs text-red-600">Calibration is overdue.</div>}
+                  {overdue && (
+                    <div className="col-span-12 -mt-1 space-y-1 text-xs text-red-600">
+                      <div>
+                        {listed?.cal === 'unknown' ? 'No calibration date is recorded.' : 'Calibration is overdue.'}
+                        {!effectiveDry && !hasRole(user, 'qa') && ' Use another instrument, or have QA accept it below.'}
+                      </div>
+                      {!effectiveDry && <Input value={e.calOverride ?? ''} placeholder="QA: why is it acceptable to use? (goes in the record)" onChange={(ev) => set({ calOverride: ev.target.value })} />}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -480,6 +610,15 @@ export function StartRunDialog({
         )}
       </div>
 
+      {!effectiveDry && !hasRole(user, 'qa') && equipment.some((e) => e.calOverride?.trim()) && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+          <p className="mb-2 text-sm text-amber-900">QA signs here to accept the equipment above. This does not sign you out.</p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Input aria-label="QA email" type="email" autoComplete="off" placeholder="QA email" value={qa.email} onChange={(e) => setQa({ ...qa, email: e.target.value })} />
+            <Input aria-label="QA password" type="password" autoComplete="new-password" placeholder="QA password" value={qa.password} onChange={(e) => setQa({ ...qa, password: e.target.value })} />
+          </div>
+        </div>
+      )}
       <label className="flex items-start gap-2 text-sm text-slate-700">
         <input type="checkbox" className="mt-0.5" checked={effectiveDry} disabled={forcedDry} onChange={(e) => setDryRun(e.target.checked)} />
         <span>

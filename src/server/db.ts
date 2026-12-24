@@ -17,6 +17,11 @@ export interface Db extends Queryable {
   dump?: () => Promise<Blob>;
 }
 
+/** Take turns choosing the next number, until this transaction ends. Not a row lock, so it cannot deadlock with one. */
+export async function lockNumbering(q: Queryable, what: 'runs' | 'anomalies') {
+  await q.query(`SELECT pg_advisory_xact_lock(${what === 'runs' ? 7101 : 7102})`);
+}
+
 export function wrapPglite(lite: PGlite): Db {
   return {
     kind: 'pglite',

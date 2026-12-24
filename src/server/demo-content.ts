@@ -76,10 +76,10 @@ export const EPS_TEST: ProcedureContent = {
           hazardous: true,
           callouts: [{ level: 'caution', text: 'Lithium-ion pack. Do not short the terminals. Use insulated probes only.' }],
           inputs: [
-            { key: 'vpack', label: 'Pack voltage', type: 'number', unit: 'V', min: 7.0, max: 8.4, nominal: 7.4, required: true },
+            { key: 'vpack', label: 'Pack voltage', type: 'number', unit: 'V', min: 7.0, max: 8.4, nominal: 7.4, required: true, metric: 'batt.ocv' },
             { key: 'v1', label: 'Cell 1 voltage', type: 'number', unit: 'V', min: 3.5, max: 4.2, required: true },
             { key: 'v2', label: 'Cell 2 voltage', type: 'number', unit: 'V', min: 3.5, max: 4.2, required: true },
-            { key: 'dv', label: 'Cell imbalance |V1 − V2|', type: 'number', unit: 'mV', max: 50, required: true },
+            { key: 'dv', label: 'Cell imbalance', type: 'calc', formula: '1000 * abs({v1} - {v2})', unit: 'mV', max: 50, required: true },
             { key: 'dmm', label: 'Photo of DMM reading', type: 'photo', required: false },
           ],
           signoffs: [op(), qa()],
@@ -87,6 +87,7 @@ export const EPS_TEST: ProcedureContent = {
         step({
           key: 'eps-inhibit',
           title: 'Verify launch inhibits (RBF pin and deployment switches)',
+          verifies: ['SYS-004'],
           body: 'With the Remove-Before-Flight (RBF) pin inserted and the deployment switches depressed in the fixture, measure resistance across the inhibit path at test points TP3–TP4.',
           inputs: [
             { key: 'r', label: 'Inhibit path resistance (RBF inserted)', type: 'number', unit: 'kΩ', min: 1000, required: true },
@@ -112,17 +113,18 @@ export const EPS_TEST: ProcedureContent = {
           body: 'Arm the current probe on the oscilloscope (single trigger), then switch the supply output ON. Record the peak inrush and the steady-state current after 10 s.',
           inputs: [
             { key: 'peak', label: 'Peak inrush current', type: 'number', unit: 'A', max: 0.45, required: true, channel: 'psu.i_peak' },
-            { key: 'iss', label: 'Steady-state input current', type: 'number', unit: 'mA', min: 40, max: 120, required: true, channel: 'psu.i_ma' },
+            { key: 'iss', label: 'Steady-state input current', type: 'number', unit: 'mA', min: 40, max: 120, required: true, channel: 'psu.i_ma', metric: 'eps.i_idle' },
           ],
           signoffs: [op(), tc()],
         }),
         step({
           key: 'eps-rails',
           title: 'Measure regulated output rails',
+          verifies: ['EPS-001'],
           body: 'Measure each rail at its test point with the DMM.',
           inputs: [
-            { key: 'v33', label: '3V3 rail (TP10)', type: 'number', unit: 'V', min: 3.135, max: 3.465, nominal: 3.3, required: true, channel: 'dmm.v1' },
-            { key: 'v5', label: '5V rail (TP11)', type: 'number', unit: 'V', min: 4.75, max: 5.25, nominal: 5.0, required: true, channel: 'dmm.v2' },
+            { key: 'v33', label: '3V3 rail (TP10)', type: 'number', unit: 'V', min: 3.135, max: 3.465, nominal: 3.3, required: true, channel: 'dmm.v1', metric: 'eps.3v3' },
+            { key: 'v5', label: '5V rail (TP11)', type: 'number', unit: 'V', min: 4.75, max: 5.25, nominal: 5.0, required: true, channel: 'dmm.v2', metric: 'eps.5v' },
             { key: 'vbat', label: 'Battery bus (TP12)', type: 'number', unit: 'V', min: 7.0, max: 8.4, required: true, channel: 'eps.vbat' },
           ],
           signoffs: [op(), qa()],
@@ -130,15 +132,17 @@ export const EPS_TEST: ProcedureContent = {
         step({
           key: 'eps-load',
           title: 'Load test 5 V rail',
+          verifies: ['EPS-002'],
           body: 'Apply a 1.0 A constant-current load to the 5 V rail for 60 s using the electronic load. Measure the rail voltage at the end of the 60 s, then the hottest point on the board with the IR thermometer.',
           inputs: [
-            { key: 'v5load', label: '5V rail under 1 A load', type: 'number', unit: 'V', min: 4.75, max: 5.25, required: true },
+            { key: 'v5load', label: '5V rail under 1 A load', type: 'number', unit: 'V', min: 4.75, max: 5.25, required: true, metric: 'eps.5v_load' },
             { key: 'tboard', label: 'Board hot-spot temperature after 60 s', type: 'number', unit: '°C', max: 60, required: true },
           ],
         }),
         step({
           key: 'eps-hk',
           title: 'Verify housekeeping telemetry',
+          verifies: ['EPS-003'],
           body: 'Request a housekeeping (HK) packet from the ground-station software. Compare the reported battery voltage with the DMM reading from step 3.3.',
           inputs: [
             { key: 'tlmv', label: 'Reported battery voltage (telemetry)', type: 'number', unit: 'V', min: 7.0, max: 8.4, required: true, channel: 'eps.vbat' },
@@ -325,3 +329,49 @@ export const COMMS_TEST: ProcedureContent = {
     },
   ],
 };
+
+/** A short functional test repeated after each environmental test and compared with the baseline. */
+export const EPS_SHORT_MARKDOWN = `# EPS short functional test (example)
+
+## Compare with the baseline
+### Record idle current and rails
+- Verifies: EPS-001
+Apply 8.0 V to J1 with a 0.6 A limit and wait 10 s. Each value must be in limits and close to its value before the environmental test.
+- Measure: Steady-state input current = 40..120 mA
+- Metric: eps.i_idle
+- Shift: 10 %
+- Measure: 3V3 rail = 3.135..3.465 V
+- Metric: eps.3v3
+- Shift: 1 %
+- Measure: 5V rail = 4.75..5.25 V
+- Metric: eps.5v
+- Shift: 1 %
+- Sign: operator, qa
+
+### Measure converter efficiency
+Load the 5 V rail with 1 A.
+- Measure: Output voltage = 4.75..5.25 V
+- Metric: eps.5v_load
+- Measure: Output current = 0.95..1.05 A
+- Measure: Input voltage = 7..8.4 V
+- Measure: Input current (A)
+- Calc: Efficiency = 100 * [Output voltage] * [Output current] / ([Input voltage] * [Input current]) | >= 85 %
+- Metric: eps.eff_5v
+- Photo: Load and supply displays
+- Sign: operator, qa
+
+### Look for damage
+- Choose: Visual inspection (No anomalies|Anomaly found) = No anomalies
+- Photo: Board, top and bottom
+- Sign: operator, qa
+`;
+
+export const DEMO_REQUIREMENTS = [
+  { identifier: 'SYS-001', title: 'Total mass', text: 'The satellite shall have a mass of 6.00 kg or less.', source: 'Example launch ICD rev B', methods: ['test'] },
+  { identifier: 'SYS-002', title: 'RF silence after deployment', text: 'The satellite shall not transmit for at least 45 minutes after deployment.', source: 'Example launch ICD rev B', methods: ['test'] },
+  { identifier: 'SYS-003', title: 'Orbital lifetime', text: 'The satellite shall re-enter within 5 years of end of mission.', source: 'Example licence condition', methods: ['analysis'] },
+  { identifier: 'SYS-004', title: 'Unpowered during launch', text: 'The satellite shall stay unpowered while the RBF pin is in or the deployment switches are pressed.', source: 'Example launch ICD rev B', methods: ['test'] },
+  { identifier: 'EPS-001', title: 'Regulated rails', text: 'The EPS shall keep the 3.3 V and 5 V rails within ±5 %.', source: 'Example EPS specification', methods: ['test'] },
+  { identifier: 'EPS-002', title: '5 V rail load', text: 'The EPS shall supply 1 A at 5 V without any part above 60 °C.', source: 'Example EPS specification', methods: ['test'] },
+  { identifier: 'EPS-003', title: 'Battery voltage telemetry', text: 'The EPS shall report battery voltage to within 100 mV.', source: 'Example EPS specification', methods: ['test'] },
+];

@@ -23,6 +23,7 @@ export function Procedures() {
   const [q, setQ] = useState('');
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [templating, setTemplating] = useState(false);
   const list = useQuery({ queryKey: ['procedures'], queryFn: () => api.get<ProcedureListItem[]>('/api/procedures') });
 
   const rows = useMemo(() => {
@@ -38,7 +39,8 @@ export function Procedures() {
         actions={
           hasRole(user, 'author') && (
             <>
-              <Button onClick={() => setImporting(true)}>Import from text</Button>
+              <Button onClick={() => setTemplating(true)}>Use a template</Button>
+              <Button onClick={() => setImporting(true)}>Import</Button>
               <Button variant="primary" onClick={() => setCreating(true)}>
                 + New procedure
               </Button>
@@ -47,6 +49,7 @@ export function Procedures() {
         }
       />
       {importing && <ImportDialog open onClose={() => setImporting(false)} />}
+      {templating && <ImportDialog open templates onClose={() => setTemplating(false)} />}
       <Card padded={false}>
         <div className="border-b border-slate-100 p-3">
           <Input placeholder="Search by number, title or description…" value={q} onChange={(e) => setQ(e.target.value)} className="max-w-md" />

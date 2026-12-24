@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { Callout, InputField, ProcedureContent, Section, Signoff, Step } from '../../../shared/schema.ts';
 import { SIGNOFF_ROLES, newKey, stepNumbers } from '../../../shared/schema.ts';
 import { describeLimits } from '../../../shared/limits.ts';
+import { checkFormula, formulaFromText, formulaToText } from '../../../shared/formula.ts';
 import { ROLE_LABELS } from '../../session.tsx';
 import { Badge, Button, Input, Select, Textarea, cx, inputCls } from '../../ui.tsx';
 import { MarkdownBody, StepBadges } from './ContentView.tsx';
@@ -100,6 +101,15 @@ export function ContentEditor({ content, update, disabled }: { content: Procedur
               ↓
             </IconBtn>
             <IconBtn
+              title="Duplicate section"
+              onClick={() => {
+                const copy: Section = { ...sec, key: newKey('sec'), title: `${sec.title} (copy)`, steps: sec.steps.map((s) => ({ ...structuredClone(s), key: newKey('st') })) };
+                update((c) => ({ ...c, sections: [...c.sections.slice(0, si + 1), copy, ...c.sections.slice(si + 1)] }));
+              }}
+            >
+              ⧉
+            </IconBtn>
+            <IconBtn
               title="Delete section"
               danger
               onClick={() => {
@@ -127,6 +137,11 @@ export function ContentEditor({ content, update, disabled }: { content: Procedur
                   setSection(si, (s) => ({ ...s, steps: s.steps.filter((_, j) => j !== sti) }));
                 }}
                 onInsertAfter={() => addStep(si, sti)}
+                onDuplicate={() => {
+                  const copy: Step = { ...structuredClone(st), key: newKey('st'), title: `${st.title} (copy)` };
+                  setSection(si, (s) => ({ ...s, steps: [...s.steps.slice(0, sti + 1), copy, ...s.steps.slice(sti + 1)] }));
+                  setOpen(copy.key);
+                }}
                 sections={content.sections.map((s, i) => ({ index: i, title: s.title }))}
                 sectionIndex={si}
                 onMoveToSection={(t) => moveStepToSection(si, sti, t)}
@@ -154,6 +169,7 @@ function StepCard(props: {
   canDown: boolean;
   onDelete: () => void;
   onInsertAfter: () => void;
+  onDuplicate: () => void;
   sections: { index: number; title: string }[];
   sectionIndex: number;
   onMoveToSection: (target: number) => void;
@@ -221,6 +237,10 @@ function StepCard(props: {
               Hazardous operation
             </label>
           </div>
+          <label className="block">
+            <span className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-500">Requirements this step verifies</span>
+            <ListInput items={step.verifies ?? []} placeholder="e.g. SYS-001, EPS-012 (leave empty if none)" onChange={(v) => set({ verifies: v.length ? v : undefined })} />
+          </label>
 
           <CalloutsEditor callouts={step.callouts} onChange={(callouts) => set({ callouts })} />
           <InputsEditor inputs={step.inputs} onChange={(inputs) => set({ inputs })} />
@@ -244,9 +264,14 @@ function StepCard(props: {
                 ))}
               </Select>
             </div>
-            <Button size="sm" variant="ghost" onClick={props.onInsertAfter}>
-              + Insert step after
-            </Button>
+            <span className="flex gap-1">
+              <Button size="sm" variant="ghost" onClick={props.onDuplicate}>
+                ⧉ Duplicate step
+              </Button>
+              <Button size="sm" variant="ghost" onClick={props.onInsertAfter}>
+                + Insert step after
+              </Button>
+            </span>
           </div>
         </div>
       )}
@@ -352,7 +377,9 @@ function InputsEditor({ inputs, onChange }: { inputs: InputField[]; onChange: (i
                 <option value="text">Text</option>
                 <option value="checkbox">Checkbox</option>
                 <option value="select">Choice list</option>
-                <option value="photo">Photo</option>
+                <option value="photo">Photo or file</option>
+                <option value="calc">Calculated</option>
+                <option value="timer">Timer</option>
               </Select>
               <div className="col-span-6 flex items-center justify-end gap-1 sm:col-span-3">
                 <label className="mr-auto flex items-center gap-1 text-xs text-slate-600 sm:mr-1">
@@ -369,10 +396,19 @@ function InputsEditor({ inputs, onChange }: { inputs: InputField[]; onChange: (i
                 </IconBtn>
               </div>
             </div>
-            {f.type === 'number' && (
+            {f.type === 'calc' && <FormulaInput inputs={inputs} at={i} onChange={(formula) => setAt(i, { formula })} />}
+            {(f.type === 'number' || f.type === 'calc' || f.type === 'timer') && (
               <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
                 <LabeledMini label="Unit">
-                  <input className={cx(inputCls, 'px-2 py-1.5')} value={f.unit ?? ''} placeholder="V" onChange={(e) => setAt(i, { unit: e.target.value || undefined })} />
+                  {f.type === 'timer' ? (
+                    <Select className="w-full py-1.5" value={f.unit} onChange={(e) => setAt(i, { unit: e.target.value })}>
+                      <option value="s">s</option>
+                      <option value="min">min</option>
+                      <option value="h">h</option>
+                    </Select>
+                  ) : (
+                    <input className={cx(inputCls, 'px-2 py-1.5')} value={f.unit ?? ''} placeholder="V" onChange={(e) => setAt(i, { unit: e.target.value || undefined })} />
+                  )}
                 </LabeledMini>
                 <LabeledMini label="Min">
                   <NumInput value={f.min} onChange={(v) => setAt(i, { min: v })} />
@@ -383,9 +419,25 @@ function InputsEditor({ inputs, onChange }: { inputs: InputField[]; onChange: (i
                 <LabeledMini label="Nominal">
                   <NumInput value={f.nominal} onChange={(v) => setAt(i, { nominal: v })} />
                 </LabeledMini>
-                <LabeledMini label="Live channel">
-                  <input className={cx(inputCls, 'px-2 py-1.5 font-mono text-xs')} value={f.channel ?? ''} placeholder="eps.vbat" onChange={(e) => setAt(i, { channel: e.target.value.trim() || undefined })} />
+                {f.type === 'number' && (
+                  <LabeledMini label="Live channel">
+                    <input className={cx(inputCls, 'px-2 py-1.5 font-mono text-xs')} value={f.channel ?? ''} placeholder="eps.vbat" onChange={(e) => setAt(i, { channel: e.target.value.trim() || undefined })} />
+                  </LabeledMini>
+                )}
+                <LabeledMini label="Measurement name (compares runs of one unit)" className="col-span-2 sm:col-span-3">
+                  <input
+                    className={cx(inputCls, 'px-2 py-1.5 font-mono text-xs')}
+                    value={f.metric ?? ''}
+                    placeholder="eps.3v3"
+                    title="Use the same name in every procedure that measures this. Letters, digits and . _ : / -"
+                    onChange={(e) => setAt(i, { metric: e.target.value.replace(/[^\w.:/-]/g, '') || undefined, ...(e.target.value ? {} : { maxShiftPct: undefined }) })}
+                  />
                 </LabeledMini>
+                {f.metric && (
+                  <LabeledMini label="Max change from baseline (%)" className="col-span-2">
+                    <NumInput value={f.maxShiftPct} onChange={(v) => setAt(i, { maxShiftPct: v })} placeholder="no limit" />
+                  </LabeledMini>
+                )}
               </div>
             )}
             {f.type === 'select' && (
@@ -423,8 +475,12 @@ function InputsEditor({ inputs, onChange }: { inputs: InputField[]; onChange: (i
 /** Drop properties that don't apply to the field's type, so the saved JSON stays tidy. */
 function clean(f: InputField): InputField {
   const out: InputField = { key: f.key, label: f.label, type: f.type, required: f.required };
-  if (f.type === 'number') {
-    if (f.unit) out.unit = f.unit;
+  if (f.type === 'calc') out.formula = f.formula ?? '';
+  if (f.type === 'number' || f.type === 'calc' || f.type === 'timer') {
+    if (f.metric) out.metric = f.metric;
+    if (f.metric && f.maxShiftPct !== undefined) out.maxShiftPct = f.maxShiftPct;
+    if (f.type === 'timer') out.unit = ['s', 'min', 'h'].includes(f.unit ?? '') ? f.unit : 'min';
+    else if (f.unit) out.unit = f.unit;
     if (f.min !== undefined) out.min = f.min;
     if (f.max !== undefined) out.max = f.max;
     if (f.nominal !== undefined) out.nominal = f.nominal;
@@ -435,6 +491,66 @@ function clean(f: InputField): InputField {
   }
   if ((f.type === 'number' || f.type === 'text') && f.channel) out.channel = f.channel;
   return out;
+}
+
+/** A formula shown with field labels, stored with field keys, so renaming a field never breaks it. */
+function FormulaInput({ inputs, at, onChange }: { inputs: InputField[]; at: number; onChange: (formula: string) => void }) {
+  const stored = inputs[at].formula ?? '';
+  const [text, setText] = useState(formulaToText(stored, inputs));
+  const parsed = formulaFromText(text, inputs, at);
+  useEffect(() => {
+    if (parsed.formula !== stored) setText(formulaToText(stored, inputs));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stored]);
+  const above = inputs.slice(0, at).filter((f) => f.type === 'number' || f.type === 'calc');
+  const check = checkFormula(parsed.formula);
+  const problem = !text.trim()
+    ? ''
+    : parsed.unknown.length
+      ? `No number called "${parsed.unknown.join('", "')}" above this field (or two fields share that label).`
+      : 'error' in check
+        ? check.error
+        : '';
+  const put = (t: string) => {
+    setText(t);
+    onChange(formulaFromText(t, inputs, at).formula);
+  };
+  return (
+    <div className="mt-2">
+      <LabeledMini label="Formula">
+        <input className={cx(inputCls, 'px-2 py-1.5 font-mono text-xs', problem && 'ring-red-400')} value={text} placeholder="100 * [Output power] / [Input power]" onChange={(e) => put(e.target.value)} />
+      </LabeledMini>
+      {problem && <p className="mt-1 text-xs text-red-600">{problem}</p>}
+      <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-slate-500">
+        {above.length ? 'Insert:' : 'Add the measurements it uses above this field first.'}
+        {above.map((f) => (
+          <button key={f.key} type="button" className="rounded bg-slate-200/70 px-1.5 py-0.5 text-slate-700 hover:bg-indigo-100" onClick={() => put(`${text}${text && !text.endsWith(' ') ? ' ' : ''}${formulaToText(`{${f.key}}`, inputs)}`)}>
+            {f.label}
+          </button>
+        ))}
+        {above.length > 0 && <span>· + − * / ^ ( ) abs sqrt ln log10 exp min max avg</span>}
+      </div>
+    </div>
+  );
+}
+
+function ListInput({ items, onChange, placeholder }: { items: string[]; onChange: (v: string[]) => void; placeholder?: string }) {
+  const [text, setText] = useState(items.join(', '));
+  const split = (t: string) => [...new Set(t.split(/[,;\s]+/).filter(Boolean))];
+  useEffect(() => {
+    if (split(text).join(' ') !== items.join(' ')) setText(items.join(', '));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items]);
+  return (
+    <Input
+      value={text}
+      placeholder={placeholder}
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(split(e.target.value));
+      }}
+    />
+  );
 }
 
 function OptionsInput({ options, onChange }: { options: string[]; onChange: (o: string[]) => void }) {

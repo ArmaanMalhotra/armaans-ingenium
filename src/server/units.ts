@@ -4,8 +4,10 @@ import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import type { User } from './auth.ts';
 import { uuid } from './crypto.ts';
-import type { Db, Queryable } from './db.ts';
+import { lockNumbering, type Db, type Queryable } from './db.ts';
 import { audit } from './integrity.ts';
+import { projectRun } from '../shared/run.ts';
+import { loadRunEvents } from './runs.ts';
 
 const fail = (status: 400 | 403 | 404 | 409, message: string) => new HTTPException(status, { message });
 
@@ -213,11 +215,15 @@ export async function getUnit(db: Db, id: string) {
   }
   const history = await db.query('SELECT id, at, type, actor_name, details FROM unit_events WHERE unit_id = $1 ORDER BY at DESC, id', [id]);
   const runs = await db.query(
-    `SELECT r.id, r.run_no, r.title, r.status, r.result, r.dry_run, r.started_at, r.ended_at, r.version_no, r.retest_of, p.number AS procedure_number
-     FROM runs r JOIN procedures p ON p.id = r.procedure_id WHERE r.unit_id = $1 ORDER BY r.run_no DESC`,
-    [id],
+    `SELECT r.id, r.run_no, r.title, r.status, r.result, r.dry_run, r.started_at, r.ended_at, r.version_no, r.retest_of, r.phase, p.number AS procedure_number, r.unit_id IS NULL AS typed_serial
+     FROM runs r JOIN procedures p ON p.id = r.procedure_id WHERE r.unit_id = $1 OR (r.unit_id IS NULL AND lower(trim(r.unit_serial)) = lower($2)) ORDER BY r.run_no DESC`,
+    [id, r.serial],
   );
   const anomalies = await db.query('SELECT id, number, title, severity, status, opened_at FROM anomalies WHERE unit_id = $1 ORDER BY number DESC', [id]);
+  // What is going on with the parts inside, at every level.
+  const parts = `WITH RECURSIVE t AS (SELECT id, serial FROM units WHERE parent_id = $1 UNION SELECT u.id, u.serial FROM units u JOIN t ON u.parent_id = t.id)`;
+  const partAnomalies = await db.query(`${parts} SELECT a.id, a.number, a.title, a.severity, a.status, t.id AS unit_id, t.serial FROM anomalies a JOIN t ON t.id = a.unit_id WHERE a.status <> 'closed' ORDER BY a.number DESC`, [id]);
+  const partRuns = await db.query(`${parts} SELECT r.id, r.run_no, r.title, r.status, r.result, r.started_at, r.phase, t.id AS unit_id, t.serial FROM runs r JOIN t ON t.id = r.unit_id WHERE NOT r.dry_run ORDER BY r.run_no DESC LIMIT 30`, [id]);
   return {
     unit: unitOut(r),
     ancestors,
@@ -225,7 +231,44 @@ export async function getUnit(db: Db, id: string) {
     history: history.map((h: any) => ({ id: h.id, at: h.at, type: h.type, actorName: h.actor_name, details: h.details })),
     runs,
     anomalies,
+    partAnomalies,
+    partRuns,
+    documents: unitDocuments(history),
   };
+}
+
+/** A document from outside the app that belongs with this unit: a certificate, a lab report, a drawing. */
+export async function addUnitFile(db: Db, user: User, id: string, raw: unknown) {
+  const input = z.object({ attachmentId: z.string().regex(/^[a-f0-9]{64}$/), filename: z.string().trim().min(1).max(255), note: z.string().trim().max(500).default('') }).parse(raw);
+  if (!has(user, 'admin', 'author', 'conductor', 'qa', 'operator', 'approver')) throw fail(403, 'You do not have permission to add documents.');
+  return db.tx(async (q) => {
+    const [u] = await q.query('SELECT serial FROM units WHERE id = $1', [id]);
+    if (!u) throw fail(404, 'Unit not found.');
+    const [f] = await q.query('SELECT mime, size FROM attachments WHERE id = $1', [input.attachmentId]);
+    if (!f) throw fail(400, 'Upload the file before adding it.');
+    await unitEvent(q, id, 'document', user, { ...input, mime: f.mime, size: f.size });
+    await audit(q, user, 'unit.document_added', 'unit', id, { serial: u.serial, ...input });
+    return { id };
+  });
+}
+/** Take a document out of the unit's list and its data package. The history keeps it. */
+export async function withdrawUnitFile(db: Db, user: User, id: string, raw: unknown) {
+  const input = z.object({ documentId: z.string().max(100), reason: z.string().trim().min(3, 'Give the reason').max(500) }).parse(raw);
+  if (!has(user, 'admin', 'author', 'conductor', 'qa', 'operator', 'approver')) throw fail(403, 'You do not have permission to withdraw documents.');
+  return db.tx(async (q) => {
+    await q.query('SELECT 1 FROM units WHERE id = $1 FOR UPDATE', [id]);
+    const doc = unitDocuments(await q.query('SELECT id, unit_id, at, type, actor_name, details FROM unit_events WHERE unit_id = $1 ORDER BY at, id', [id])).find((d) => d.id === input.documentId);
+    if (!doc) throw fail(404, 'That document was not found, or was withdrawn already.');
+    await unitEvent(q, id, 'document_withdrawn', user, { documentId: doc.id, filename: doc.filename, reason: input.reason });
+    await audit(q, user, 'unit.document_withdrawn', 'unit', id, { documentId: doc.id, filename: doc.filename, reason: input.reason });
+    return { id };
+  });
+}
+export function unitDocuments(events: any[]) {
+  const gone = new Set(events.filter((e) => e.type === 'document_withdrawn').map((e) => e.details.documentId));
+  return events
+    .filter((e) => e.type === 'document' && !gone.has(e.id))
+    .map((e) => ({ id: e.id as string, unitId: e.unit_id as string, attachmentId: e.details.attachmentId as string, filename: e.details.filename as string, mime: e.details.mime as string, note: (e.details.note ?? '') as string, by: e.actor_name as string, at: e.at }));
 }
 
 // ---------------------------------------------------------------- anomalies
@@ -272,6 +315,7 @@ function anomalyOut(r: any) {
     retestRunNo: r.retest_run_no ?? null,
     retestRunStatus: r.retest_run_status ?? null,
     retestRunResult: r.retest_run_result ?? null,
+    retestRunDryRun: !!r.retest_run_dry,
     openedBy: r.opened_by_name,
     openedAt: r.opened_at,
     closedBy: r.closed_by_name ?? null,
@@ -281,7 +325,7 @@ function anomalyOut(r: any) {
 }
 
 const ANOMALY_SQL = `
-  SELECT a.*, u.serial AS unit_serial, r.run_no, rr.run_no AS retest_run_no, rr.status AS retest_run_status, rr.result AS retest_run_result,
+  SELECT a.*, u.serial AS unit_serial, r.run_no, rr.run_no AS retest_run_no, rr.status AS retest_run_status, rr.result AS retest_run_result, rr.dry_run AS retest_run_dry,
          ob.name AS opened_by_name, cb.name AS closed_by_name
   FROM anomalies a
   LEFT JOIN units u ON u.id = a.unit_id
@@ -304,6 +348,7 @@ export async function createAnomaly(db: Db, user: User, raw: unknown) {
       const [u] = await q.query('SELECT 1 FROM units WHERE id = $1', [unitId]);
       if (!u) throw fail(404, 'Unit not found.');
     }
+    await lockNumbering(q, 'anomalies');
     const [{ next }] = await q.query('SELECT coalesce(max(number), 0)::int + 1 AS next FROM anomalies');
     const id = uuid();
     await q.query(
@@ -354,6 +399,23 @@ export async function getAnomaly(db: Db, id: string) {
   return { anomaly: anomalyOut(r), events: events.map((e: any) => ({ id: e.id, at: e.at, type: e.type, actorName: e.actor_name, details: e.details })) };
 }
 
+/** Attach a photo or file that was uploaded before. It becomes part of the anomaly's history. */
+export async function addAnomalyFile(db: Db, user: User, id: string, raw: unknown) {
+  const input = z.object({ attachmentId: z.string().regex(/^[a-f0-9]{64}$/), filename: z.string().trim().min(1).max(255) }).parse(raw);
+  if (!has(user, 'admin', 'author', 'conductor', 'qa', 'operator', 'approver')) throw fail(403, 'You do not have permission to work anomalies.');
+  return db.tx(async (q) => {
+    const [a] = await q.query('SELECT id, number, status FROM anomalies WHERE id = $1 FOR UPDATE', [id]);
+    if (!a) throw fail(404, 'Anomaly not found.');
+    if (a.status === 'closed') throw fail(409, 'This anomaly is closed.');
+    const [f] = await q.query('SELECT mime, size FROM attachments WHERE id = $1', [input.attachmentId]);
+    if (!f) throw fail(400, 'Upload the file before attaching it.');
+    const details = { attachmentId: input.attachmentId, filename: input.filename, mime: f.mime, size: f.size };
+    await anomalyEvent(q, id, 'attachment', user, details);
+    await audit(q, user, 'anomaly.file_added', 'anomaly', id, { code: `AR-${String(a.number).padStart(4, '0')}`, ...details });
+    return { id };
+  });
+}
+
 const NEXT_STATUS: Record<string, string[]> = {
   open: ['investigating', 'dispositioned'],
   investigating: ['open', 'dispositioned'],
@@ -379,11 +441,11 @@ export async function updateAnomaly(db: Db, user: User, id: string, raw: unknown
       sets.push(`${col} = $${params.length}`);
     };
     const changed: Record<string, unknown> = {};
-    if (input.title !== undefined && input.title !== a.title) (set('title', input.title), (changed.title = input.title));
-    if (input.description !== undefined && input.description !== a.description) (set('description', input.description), (changed.description = true));
+    if (input.title !== undefined && input.title !== a.title) (set('title', input.title), (changed.title = { from: a.title, to: input.title }));
+    if (input.description !== undefined && input.description !== a.description) (set('description', input.description), (changed.description = { from: a.description, to: input.description }));
     if (input.severity !== undefined && input.severity !== a.severity) (set('severity', input.severity), (changed.severity = { from: a.severity, to: input.severity }));
-    if (input.rootCause !== undefined && input.rootCause !== a.root_cause) (set('root_cause', input.rootCause), (changed.rootCause = input.rootCause));
-    if (input.correctiveAction !== undefined && input.correctiveAction !== a.corrective_action) (set('corrective_action', input.correctiveAction), (changed.correctiveAction = input.correctiveAction));
+    if (input.rootCause !== undefined && input.rootCause !== a.root_cause) (set('root_cause', input.rootCause), (changed.rootCause = { from: a.root_cause, to: input.rootCause }));
+    if (input.correctiveAction !== undefined && input.correctiveAction !== a.corrective_action) (set('corrective_action', input.correctiveAction), (changed.correctiveAction = { from: a.corrective_action, to: input.correctiveAction }));
     if (input.disposition !== undefined && input.disposition !== a.disposition) {
       if (!has(user, 'qa', 'conductor', 'admin')) throw fail(403, 'Only QA or a Test Conductor can disposition an anomaly.');
       set('disposition', input.disposition);
@@ -400,8 +462,17 @@ export async function updateAnomaly(db: Db, user: User, id: string, raw: unknown
         if (!rootCause.trim()) throw fail(409, 'Record the root cause before closing.');
         if (disposition === 'retest' || disposition === 'rework' || disposition === 'repair') {
           if (!a.retest_run_id) throw fail(409, `Disposition "${disposition}" needs a passing retest run before closure. Start a retest from this anomaly.`);
-          const [rr] = await q.query('SELECT status, result, run_no FROM runs WHERE id = $1', [a.retest_run_id]);
-          if (rr.status !== 'completed' || rr.result !== 'pass') throw fail(409, `Retest RUN-${String(rr.run_no).padStart(4, '0')} has not passed yet.`);
+          // The latest retest for record decides. One that was started by mistake and aborted does not count.
+          const cols = 'id, status, result, run_no, dry_run, content';
+          const [latest] = await q.query(`SELECT ${cols} FROM runs WHERE retest_of = $1 AND NOT dry_run AND status <> 'aborted' ORDER BY run_no DESC LIMIT 1`, [id]);
+          const rr = latest ?? (await q.query(`SELECT ${cols} FROM runs WHERE id = $1`, [a.retest_run_id]))[0];
+          if (rr.id !== a.retest_run_id) set('retest_run_id', rr.id);
+          const rcode = `RUN-${String(rr.run_no).padStart(4, '0')}`;
+          if (rr.status !== 'completed' || rr.result !== 'pass') throw fail(409, `Retest ${rcode} has not passed yet.`);
+          if (rr.dry_run) throw fail(409, `Retest ${rcode} was a dry run, which is not for record. Run the retest for record.`);
+          // The step that failed has to have been done again, not skipped.
+          const step = a.step_key ? projectRun(rr.content, await loadRunEvents(q, rr.id)).byKey.get(a.step_key) : undefined;
+          if (step && step.status !== 'complete') throw fail(409, `Step ${step.number} (where the anomaly was found) was ${step.status.replace('_', ' ')} in retest ${rcode}. It has to be completed.`);
         }
         set('closed_by', user.id);
         sets.push('closed_at = now()');

@@ -1,5 +1,7 @@
 // HTTP API. All routes are under /api. Portable: the same app runs under Node and
 // inside the browser for the GitHub Pages demo (static files are added by index.ts).
+import { notify } from './notify.ts';
+import { waitingFor, waitingText } from '../shared/waiting.ts';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { csrf } from 'hono/csrf';
@@ -36,6 +38,12 @@ import { randomBytes, sha256, toBase64Url, uuid } from './crypto.ts';
 import { platform } from './platform.ts';
 import * as T from './telemetry.ts';
 import * as U from './units.ts';
+import * as E from './equipment.ts';
+import * as Q from './requirements.ts';
+import { fullBackup } from './backup.ts';
+import { addLog, getLogPage } from './hardware-log.ts';
+import { buildUnitPackage, matrixCsv } from './package.ts';
+import { siblings, unitTrends } from './baseline.ts';
 import { type User } from './auth.ts';
 
 export function createApp(db: Db) {
@@ -54,6 +62,12 @@ export function createApp(db: Db) {
   // Bearer-token clients (scripts, instruments) don't use cookies, so CSRF doesn't apply.
   app.use('/api/*', (c, next) => (config.browserDemo || /^Bearer\s/i.test(c.req.header('authorization') ?? '') ? next() : csrfCheck(c, next)));
   app.use('/api/*', loadUser);
+  // A temporary password is known to the admin who set it, so it cannot be used to
+  // change records: the person chooses their own first.
+  app.use('/api/*', async (c, next) => {
+    if (c.get('user')?.mustChangePassword && c.req.method !== 'GET' && !c.req.path.startsWith('/api/auth/')) throw new HTTPException(403, { message: 'Choose your own password first (your name, bottom left → Account).' });
+    await next();
+  });
 
   app.onError((err, c) => {
     if (err instanceof HTTPException) return c.json({ error: err.message }, err.status);
@@ -192,7 +206,8 @@ export function createApp(db: Db) {
          WHERE id = $5`,
         [body.name ?? null, body.roles ? JSON.stringify(body.roles) : null, body.active ?? null, body.password ? hashPassword(body.password) : null, id],
       );
-      if (body.active === false) await q.query('DELETE FROM sessions WHERE user_id = $1', [id]);
+      // Disabling an account or resetting its password signs it out everywhere.
+      if (body.active === false || body.password) await q.query('DELETE FROM sessions WHERE user_id = $1', [id]);
       await audit(q, admin, 'user.updated', 'user', id, { name: body.name, roles: body.roles, active: body.active, passwordReset: !!body.password });
     });
     return c.json({ ok: true });
@@ -230,8 +245,8 @@ export function createApp(db: Db) {
   });
 
   api.put('/versions/:id/content', requireRole('author'), async (c) => {
-    const body = z.object({ content: z.unknown(), changeSummary: z.string().max(2000).optional() }).parse(await c.req.json());
-    return c.json(await P.saveContent(db, c.get('user'), c.req.param('id'), body.content, body.changeSummary));
+    const body = z.object({ content: z.unknown(), changeSummary: z.string().max(2000).optional(), baseHash: z.string().max(100).optional() }).parse(await c.req.json());
+    return c.json(await P.saveContent(db, c.get('user'), c.req.param('id'), body.content, body.changeSummary, body.baseHash));
   });
 
   api.delete('/versions/:id', requireRole('author'), async (c) => {
@@ -242,6 +257,8 @@ export function createApp(db: Db) {
   api.post('/versions/:id/submit', requireRole('author'), async (c) => {
     const body = z.object({ changeSummary: z.string().max(2000) }).parse(await c.req.json());
     await P.submitForReview(db, c.get('user'), c.req.param('id'), body.changeSummary);
+    const [v] = await db.query('SELECT v.version_no, p.number, p.title FROM procedure_versions v JOIN procedures p ON p.id = v.procedure_id WHERE v.id = $1', [c.req.param('id')]);
+    notify('review_requested', `${v.number} v${v.version_no} is ready for review: ${v.title}`, `/versions/${c.req.param('id')}`);
     return c.json({ ok: true });
   });
 
@@ -364,7 +381,7 @@ export function createApp(db: Db) {
     return new Response(a.bytes as BodyInit, {
       headers: {
         'Content-Type': a.inline ? a.meta.mime : 'application/octet-stream',
-        'Content-Disposition': `${a.inline ? 'inline' : 'attachment'}; filename="${a.meta.filename.replace(/"/g, '')}"`,
+        'Content-Disposition': `${a.inline ? 'inline' : 'attachment'}; filename="${a.meta.filename.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(a.meta.filename.toWellFormed()).replace(/['()*]/g, (x: string) => '%' + x.charCodeAt(0).toString(16))}`,
         'Cache-Control': 'private, max-age=31536000, immutable',
         'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
       },
@@ -376,9 +393,12 @@ export function createApp(db: Db) {
     const u = c.get('user');
     const active = await R.listRuns(db, { active: true });
     const activeRuns = [];
+    const waiting: unknown[] = [];
     for (const r of active) {
       const [row] = await db.query('SELECT content FROM runs WHERE id = $1', [r.id]);
       const st = projectRun(row.content, await R.loadRunEvents(db, r.id));
+      for (const w of waitingFor(st))
+        if (w.roles.some((x) => u.roles.includes(x)) && !w.not.includes(u.id)) waiting.push({ runId: r.id, runNo: r.run_no, runTitle: r.title, stepKey: w.stepKey, kind: w.kind, holdPoint: w.holdPoint, text: waitingText(w), only: w.roles });
       activeRuns.push({ ...P.runSummaryOut(r), counts: st.counts, presence: hub.getPresence(r.id) });
     }
     const reviews = await db.query(
@@ -392,6 +412,7 @@ export function createApp(db: Db) {
     return c.json({
       hardware: await U.hardwareSummary(db),
       anomalies,
+      waiting,
       activeRuns,
       reviews: reviews.map((v: any) => ({
         versionId: v.id,
@@ -422,6 +443,10 @@ export function createApp(db: Db) {
     return c.json({ audit: auditResult, runs: runResults });
   });
   api.get('/admin/backups', requireRole('admin'), async (c) => c.json({ dbKind: db.kind, backups: await platform().listBackups(), everyHours: config.backupEveryHours }));
+  api.get('/admin/backups/full.zip', requireRole('admin'), async (c) => {
+    const b = await fullBackup(db, c.get('user'));
+    return new Response(b.stream, { headers: { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${b.filename}"` } });
+  });
   api.post('/admin/backups', requireRole('admin'), async (c) => {
     const r = await platform().createBackup(db);
     await db.tx((q) => audit(q, c.get('user'), 'backup.created', 'system', 'backup', { file: r.file }));
@@ -448,15 +473,48 @@ function addHardwareRoutes(api: Hono<AppEnv>, db: Db) {
     return c.json({ ok: true });
   });
 
+  api.post('/units/:id/files', requireUser, async (c) => c.json(await U.addUnitFile(db, c.get('user'), c.req.param('id'), await c.req.json())));
+  api.post('/units/:id/files/withdraw', requireUser, async (c) => c.json(await U.withdrawUnitFile(db, c.get('user'), c.req.param('id'), await c.req.json())));
+  api.get('/units/:id/siblings', requireUser, async (c) => c.json(await siblings(db, c.req.param('id'))));
+  api.get('/units/:id/trends', requireUser, async (c) => c.json(await unitTrends(db, c.req.param('id'))));
+
+  api.get('/units/:id/log', requireUser, async (c) => c.json(await getLogPage(db, c.req.param('id'))));
+  api.post('/units/:id/log', requireUser, async (c) => c.json(await addLog(db, c.get('user'), c.req.param('id'), await c.req.json())));
+
+  api.get('/units/:id/package.zip', requireUser, async (c) => {
+    const p = await buildUnitPackage(db, c.req.param('id'), c.get('user'));
+    return new Response(p.stream, { headers: { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${p.filename}"` } });
+  });
+
+  api.get('/requirements', requireUser, async (c) => c.json(await Q.verificationMatrix(db, c.req.query('unitId') || null)));
+  api.get('/requirements/matrix.csv', requireUser, async (c) => {
+    const csv = matrixCsv(await Q.verificationMatrix(db, c.req.query('unitId') || null));
+    return new Response('\uFEFF' + csv, { headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="verification-matrix.csv"' } });
+  });
+  api.post('/requirements', requireUser, async (c) => c.json(await Q.saveRequirements(db, c.get('user'), await c.req.json())));
+  api.post('/requirements/:id/closure', requireUser, async (c) => c.json(await Q.closeRequirement(db, c.get('user'), c.req.param('id'), await c.req.json())));
+  api.delete('/requirements/:id', requireUser, async (c) => c.json(await Q.deleteRequirement(db, c.get('user'), c.req.param('id'))));
+
+  api.get('/equipment', requireUser, async (c) => c.json(await E.listEquipment(db)));
+  api.post('/equipment', requireUser, async (c) => c.json(await E.createEquipment(db, c.get('user'), await c.req.json())));
+  api.get('/equipment/:id', requireUser, async (c) => c.json(await E.equipmentUse(db, c.req.param('id'))));
+  api.patch('/equipment/:id', requireUser, async (c) => c.json(await E.updateEquipment(db, c.get('user'), c.req.param('id'), await c.req.json())));
+
   api.get('/anomalies', requireUser, async (c) =>
     c.json(await U.listAnomalies(db, { status: c.req.query('status') || undefined, unitId: c.req.query('unitId') || undefined, runId: c.req.query('runId') || undefined })),
   );
-  api.post('/anomalies', requireUser, async (c) => c.json(await U.createAnomaly(db, c.get('user'), await c.req.json())));
+  api.post('/anomalies', requireUser, async (c) => {
+    const body = await c.req.json();
+    const a = await U.createAnomaly(db, c.get('user'), body);
+    notify('anomaly_opened', `${a.code} opened: ${body.title}`, `/anomalies/${a.id}`);
+    return c.json(a);
+  });
   api.get('/anomalies/:id', requireUser, async (c) => c.json(await U.getAnomaly(db, c.req.param('id'))));
   api.patch('/anomalies/:id', requireUser, async (c) => c.json(await U.updateAnomaly(db, c.get('user'), c.req.param('id'), await c.req.json())));
   // Start a retest run from an anomaly (same procedure's current released version, same unit).
+  api.post('/anomalies/:id/files', requireUser, async (c) => c.json(await U.addAnomalyFile(db, c.get('user'), c.req.param('id'), await c.req.json())));
   api.post('/anomalies/:id/retest', requireRole('conductor'), async (c) => {
-    const body = z.object({ versionId: z.string().optional(), dryRun: z.boolean().optional() }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({ versionId: z.string().optional(), dryRun: z.boolean().optional(), equipment: z.array(z.unknown()).optional(), phase: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
     const { anomaly } = await U.getAnomaly(db, c.req.param('id'));
     if (anomaly.status === 'closed') throw new HTTPException(409, { message: 'This anomaly is closed.' });
     let versionId = body.versionId;
@@ -472,6 +530,8 @@ function addHardwareRoutes(api: Hono<AppEnv>, db: Db) {
       unitId: anomaly.unitId ?? undefined,
       retestOf: anomaly.id,
       dryRun: body.dryRun ?? false,
+      equipment: body.equipment ?? [],
+      phase: body.phase,
       title: `Retest for ${anomaly.code}: ${anomaly.title}`.slice(0, 200),
     });
     return c.json(created);

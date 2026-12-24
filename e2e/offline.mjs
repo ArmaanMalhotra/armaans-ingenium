@@ -1,0 +1,37 @@
+// A tablet loses its connection: a value and a photo are kept, shown, and sent when it is back.
+// Usage: node e2e/offline.mjs http://127.0.0.1:3000 [screenshotDir]
+import { chromium } from '@playwright/test';
+const base = process.argv[2] ?? 'http://127.0.0.1:3000';
+const shots = process.argv[3] ?? 'e2e-shots';
+const browser = await chromium.launch();
+const ctx = await browser.newContext({ viewport: { width: 1000, height: 1100 } });
+await ctx.request.post(base + '/api/auth/login', { data: { email: 'operator@example.org', password: 'ingenium-demo' }, headers: { origin: base } });
+const page = await ctx.newPage();
+page.setDefaultTimeout(6000);
+let bad = 0;
+const check = (name, ok) => (console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}`), ok || bad++);
+await page.goto(base + '/runs');
+await page.getByText('RUN-0004').first().click();
+await page.getByText('Measure converter efficiency').last().waitFor();
+const id = page.url().split('/').pop();
+const events = async () => (await (await ctx.request.get(`${base}/api/runs/${id}`)).json()).events;
+const before = (await events()).length;
+await ctx.setOffline(true);
+const card = page.locator('article', { hasText: 'Look for damage' });
+await card.getByRole('button', { name: 'No anomalies' }).click();
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+await card.locator('input[type=file]').first().setInputFiles({ name: 'board.png', mimeType: 'image/png', buffer: png });
+await card.getByAltText('board.png').waitFor();
+check('photo shows while offline', await card.getByAltText('board.png').evaluate((i) => i.complete && i.naturalWidth > 0));
+await page.screenshot({ path: `${shots}/offline.png` });
+await ctx.setOffline(false);
+let now = [];
+for (let i = 0; i < 24 && now.length < before + 2; i++) (await page.waitForTimeout(500), (now = await events()));
+const added = now.slice(before);
+check('both arrived once, in order', JSON.stringify(added.map((e) => e.type)) === '["value_recorded","attachment_added"]');
+const att = added[1]?.payload;
+const got = att && (await ctx.request.get(`${base}/api/attachments/${att.attachmentId}`));
+check('the photo is on the server', !!got && got.ok() && (await got.body()).equals(png));
+check('the record verifies', (await (await ctx.request.get(`${base}/api/runs/${id}/verify`)).json()).ok === true);
+await browser.close();
+process.exit(bad ? 1 : 0);

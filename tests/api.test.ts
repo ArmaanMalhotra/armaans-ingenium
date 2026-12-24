@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
-import { openPglite, type Db } from '../src/server/db.ts';
+import type { Db } from '../src/server/db.ts';
+import { openTestDb } from './test-db.ts';
 import { setPlatform } from '../src/server/platform.ts';
 import { nodePlatform } from '../src/server/platform-node.ts';
 import { demoPng } from '../src/server/png.ts';
@@ -36,7 +37,7 @@ const cid = () => `test-${Date.now()}-${n++}`;
 beforeAll(async () => {
   config.dataDir = fs.mkdtempSync('/tmp/aig-test-');
   setPlatform(nodePlatform);
-  db = await openPglite();
+  db = await openTestDb();
   app = createApp(db);
   await seedDemo(db, { quiet: true });
 }, 120_000);
@@ -59,7 +60,7 @@ describe('seeded demo', () => {
   it('has two released procedures and a verified completed run', async () => {
     const tc = await login('conductor@example.org');
     const procs = (await tc.get('/api/procedures')).body;
-    expect(procs.map((p: any) => p.number)).toEqual(['EX-COM-003', 'EX-DEP-002', 'EX-EPS-001', 'EX-TVAC-004']);
+    expect(procs.map((p: any) => p.number)).toEqual(['EX-COM-003', 'EX-DEP-002', 'EX-EPS-001', 'EX-EPS-005', 'EX-TVAC-004']);
     expect(procs.filter((p: any) => p.number !== 'EX-TVAC-004').every((p: any) => p.released?.versionNo === 1)).toBe(true);
     expect(procs.find((p: any) => p.number === 'EX-TVAC-004').working.status).toBe('in_review');
     const runs = (await tc.get('/api/runs')).body;
@@ -250,8 +251,8 @@ describe('hardware, anomalies, instruments', () => {
     const sat = units.find((u: any) => u.serial === 'SAT-EM-01');
     const eps = units.find((u: any) => u.serial === 'EPS-EM-0007');
     expect(sat.kind).toBe('spacecraft');
-    expect(eps.runCount).toBe(1);
-    expect(eps.lastRun.result).toBe('pass');
+    expect(eps.runCount).toBe(2); // the baseline, and the test after vibration that is still open
+    expect(eps.lastRun).toMatchObject({ status: 'in_progress', result: null });
     // install the EPS board into the spacecraft
     expect((await tc.call('PATCH', `/api/units/${eps.id}`, { parentId: sat.id, reason: 'Integration' })).status).toBe(200);
     const d = (await tc.get(`/api/units/${eps.id}`)).body;

@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react';
-import { NavLink, Outlet, useLocation, useNavigate, type RouteObject } from 'react-router';
+import { Verification } from './pages/Verification.tsx';
+import { EquipmentDetail, EquipmentList } from './pages/Equipment.tsx';
+import { Link, NavLink, Outlet, useLocation, useNavigate, type RouteObject } from 'react-router';
 import { useSession, ROLE_LABELS, hasRole } from './session.tsx';
-import { Avatar, Badge, cx } from './ui.tsx';
+import { Avatar, cx } from './ui.tsx';
 import { Login, Setup } from './pages/Login.tsx';
 import { Dashboard } from './pages/Dashboard.tsx';
 import { Procedures } from './pages/Procedures.tsx';
@@ -25,6 +27,8 @@ const ICONS: Record<string, ReactNode> = {
   cube: <path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10" />,
   alert: <path d="M12 3 2 21h20zM12 9v5M12 17.5v.5" />,
   signal: <path d="M2 20h2v-4H2zM7 20h2v-8H7zM12 20h2V8h-2zM17 20h2V4h-2z" />,
+  gauge: <path d="M4 18a9 9 0 1116 0zM12 14l4-5" />,
+  check: <path d="M4 4h16v16H4zM8 12l3 3 5-6" />,
   gear: <path d="M12 8a4 4 0 100 8 4 4 0 000-8zM4 12h2M18 12h2M12 4v2M12 18v2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M6.3 17.7l1.4-1.4M16.3 7.7l1.4-1.4" />,
   book: <path d="M4 4h7a3 3 0 013 3v13a2 2 0 00-2-2H4zM20 4h-5a3 3 0 00-3 3v13a2 2 0 012-2h6z" />,
 };
@@ -58,6 +62,8 @@ function Layout() {
     { to: '/procedures', label: 'Procedures', icon: 'doc' },
     { to: '/runs', label: 'Runs', icon: 'play' },
     { to: '/units', label: 'Hardware', icon: 'cube' },
+    { to: '/verification', label: 'Verification', icon: 'check' },
+    { to: '/equipment', label: 'Equipment', icon: 'gauge' },
     { to: '/anomalies', label: 'Anomalies', icon: 'alert' },
     { to: '/telemetry', label: 'Telemetry', icon: 'signal' },
     ...(hasRole(user, 'admin', 'qa') ? [{ to: '/admin', label: 'Admin', icon: 'gear' }] : []),
@@ -135,7 +141,11 @@ function Layout() {
           </button>
           <Logo className="h-6 w-6" />
           <span className="text-sm font-semibold">{config.appName}</span>
-          {user.mustChangePassword && <Badge color="amber">Change your password</Badge>}
+          {user.mustChangePassword && (
+            <Link to="/account" className="ml-auto rounded-md bg-amber-100 px-2 py-2 text-xs font-semibold text-amber-900 underline">
+              Change your password
+            </Link>
+          )}
         </header>
         <main className={cx('mx-auto w-full flex-1 px-4 py-5 sm:px-6', isRun ? 'max-w-7xl' : 'max-w-6xl')}>
           <Outlet />
@@ -165,6 +175,9 @@ export const routes: RouteObject[] = [
       { path: 'runs/:id', element: <RunPage /> },
       { path: 'units', element: <Units /> },
       { path: 'units/:id', element: <UnitDetail /> },
+      { path: 'verification', element: <Verification /> },
+      { path: 'equipment', element: <EquipmentList /> },
+      { path: 'equipment/:id', element: <EquipmentDetail /> },
       { path: 'anomalies', element: <Anomalies /> },
       { path: 'anomalies/:id', element: <AnomalyDetail /> },
       { path: 'telemetry', element: <Telemetry /> },

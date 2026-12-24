@@ -145,6 +145,7 @@ export async function resolveSigner(
       throw new HTTPException(403, { message: 'That email and password did not match an active account.' });
     }
     clearFailures(email);
+    if (u.mustChangePassword) throw new HTTPException(403, { message: `${u.name} is still using a temporary password. They need to sign in and choose their own before signing.` });
     const { passwordHash: _ignored, ...signer } = u;
     return { signer, method: u.id === sessionUser.id ? 'password' : 'sign_as' };
   }

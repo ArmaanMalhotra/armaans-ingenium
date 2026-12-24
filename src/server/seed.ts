@@ -5,7 +5,12 @@ import type { Role } from '../shared/schema.ts';
 import { hashPassword, rowToUser, type User } from './auth.ts';
 import { uuid } from './crypto.ts';
 import type { Db } from './db.ts';
-import { COMMS_TEST, DEPLOY_TEST, EPS_TEST } from './demo-content.ts';
+import { COMMS_TEST, DEPLOY_TEST, EPS_TEST, DEMO_REQUIREMENTS, EPS_SHORT_MARKDOWN } from './demo-content.ts';
+import { createEquipment } from './equipment.ts';
+import { addLog } from './hardware-log.ts';
+import { saveRequirements } from './requirements.ts';
+
+const inDays = (n: number) => new Date(Date.now() + n * 86400_000).toISOString().slice(0, 10);
 import { demoPng } from './png.ts';
 import { TVAC_MARKDOWN } from './demo-tvac.ts';
 import { importMarkdown } from '../shared/import.ts';
@@ -95,16 +100,43 @@ export async function seedDemo(db: Db, opts: { quiet?: boolean; progress?: (msg:
   void obc;
   void batt;
 
+  for (const [assetId, name, days, location] of [
+    ['LAB-PSU-02', 'Bench power supply (Keysight E36313A)', 130, 'Electronics lab'],
+    ['LAB-DMM-05', 'Digital multimeter (Fluke 87V)', 82, 'Electronics lab'],
+    ['LAB-LOAD-01', 'Electronic load (Rigol DL3021)', 240, 'Electronics lab'],
+    ['LAB-PM-01', 'Inline RF power meter', 190, 'RF bench'],
+    ['LAB-IR-02', 'IR thermometer', -12, 'Electronics lab'],
+    ['LAB-TQ-03', 'Torque screwdriver, 0.1 to 1.2 N·m', 150, 'Clean room bench 2'],
+    ['LAB-ATT-30', '30 dB attenuator, 50 W', null, 'RF bench'],
+    ['GS-SDR-01', 'Ground-station SDR (USRP B205mini)', null, 'RF bench'],
+  ] as const) await createEquipment(db, users.qa, { assetId, name, calRequired: days !== null, calDue: days === null ? '' : inDays(days), location });
+  // Connector mates and torque, as a technician would log them during integration.
+  const [tq] = await db.query(`SELECT id FROM equipment WHERE asset_id = 'LAB-TQ-03'`);
+  const log = (u: string, who: User, e: any) => addLog(db, who, u, e);
+  const coc = await R.saveAttachment(db, users.qa, new File(['EXAMPLE certificate of conformance\nStructure DS-3U-100, engineering model\n'], 'CoC-structure-example.txt', { type: 'text/plain' }));
+  await U.addUnitFile(db, users.qa, sat, { attachmentId: coc.id, filename: 'CoC-structure-example.txt', note: 'Certificate of conformance (example)' });
+  await log(sat, users.op, { kind: 'mate_limit', item: 'UHF J2', value: 25, note: 'Example limit; use the one in the connector datasheet' });
+  await log(sat, users.op, { kind: 'mate_limit', item: 'EPS J7', value: 5, note: 'Example limit; flight harness side' });
+  for (const kind of ['mate', 'demate', 'mate', 'demate', 'mate', 'demate', 'mate']) {
+    const { id } = await log(sat, users.op, { kind, item: 'EPS J7' });
+    await log(sat, users.qa, { kind: 'check', refId: id });
+  }
+  await log(sat, users.op, { kind: 'mate', item: 'UHF J2' });
+  for (const [bolt, v] of [['+X panel, screw 1', 0.61], ['+X panel, screw 2', 0.6], ['+X panel, screw 3', 0.72]] as const) await log(sat, users.op, { kind: 'torque', item: bolt, value: v, valueUnit: 'N·m', min: 0.55, max: 0.65, equipmentId: tq.id });
+  await log(sat, users.op, { kind: 'hours', value: 4.5, note: 'Integrated power-on' });
+  await saveRequirements(db, users.author, { rows: DEMO_REQUIREMENTS });
+
   // ---- RUN 1: completed EPS test
   progress('Executing example runs…');
   const run1 = await R.startRun(db, users.tc, {
     versionId: eps.versionId,
     unitSerial: 'EPS-EM-0007',
     title: 'EPS engineering model — first functional test',
+    phase: 'baseline',
     equipment: [
-      { name: 'Bench power supply (Keysight E36313A)', id: 'LAB-PSU-02', calDue: '2027-05-01' },
-      { name: 'Digital multimeter (Fluke 87V)', id: 'LAB-DMM-05', calDue: '2027-03-15' },
-      { name: 'Electronic load (Rigol DL3021)', id: 'LAB-LOAD-01', calDue: '2027-08-20' },
+      { name: 'Bench power supply (Keysight E36313A)', id: 'LAB-PSU-02', calDue: inDays(130) },
+      { name: 'Digital multimeter (Fluke 87V)', id: 'LAB-DMM-05', calDue: inDays(82) },
+      { name: 'Electronic load (Rigol DL3021)', id: 'LAB-LOAD-01', calDue: inDays(240) },
     ],
   });
   let n1 = 0;
@@ -138,7 +170,6 @@ export async function seedDemo(db: Db, opts: { quiet?: boolean; progress?: (msg:
   await val(r1, op2, 'eps-ocv', 'vpack', '7.92');
   await val(r1, op2, 'eps-ocv', 'v1', '3.97');
   await val(r1, op2, 'eps-ocv', 'v2', '3.95');
-  await val(r1, op2, 'eps-ocv', 'dv', '20');
   await sign(r1, op2, 'eps-ocv', 'op');
   await sign(r1, qa, 'eps-ocv', 'qa', DEMO_PASSWORD);
   await val(r1, op2, 'eps-inhibit', 'r', '5000');
@@ -203,7 +234,7 @@ export async function seedDemo(db: Db, opts: { quiet?: boolean; progress?: (msg:
   const run2 = await R.startRun(db, users.tc, {
     versionId: dep.versionId,
     unitSerial: 'SAT-EM-01',
-    equipment: [{ name: 'Deployment GSE box', id: 'GSE-DEP-01', calDue: '' }, { name: 'Digital multimeter (Fluke 87V)', id: 'LAB-DMM-05', calDue: '2027-03-15' }],
+    equipment: [{ name: 'Deployment GSE box', id: 'GSE-DEP-01', calDue: '' }, { name: 'Digital multimeter (Fluke 87V)', id: 'LAB-DMM-05', calDue: inDays(82) }],
   });
   const r2 = run2.id;
   await attach(r2, op, 'dep-mount', 'photo', 'fixture.png', 90);
@@ -243,7 +274,7 @@ export async function seedDemo(db: Db, opts: { quiet?: boolean; progress?: (msg:
     title: 'Flatsat comms functional — EM',
     equipment: [
       { name: 'Ground-station SDR (USRP B205mini)', id: 'GS-SDR-01', calDue: '' },
-      { name: 'Inline RF power meter', id: 'LAB-PM-01', calDue: '2027-06-30' },
+      { name: 'Inline RF power meter', id: 'LAB-PM-01', calDue: inDays(190) },
       { name: '30 dB attenuator, 50 W', id: 'LAB-ATT-30', calDue: '' },
     ],
   });
@@ -251,6 +282,26 @@ export async function seedDemo(db: Db, opts: { quiet?: boolean; progress?: (msg:
   await val(r3, op, 'com-config', 'atten', 'true');
   await val(r3, op, 'com-config', 'bridge', 'true');
   await sign(r3, op, 'com-config', 'op');
+
+  // ---- RUN 4: the same board after vibration. Every value is in limits, but idle current moved
+  // 15 % since the baseline run, so the step cannot be signed until someone looks into it.
+  {
+    const imported = importMarkdown(EPS_SHORT_MARKDOWN);
+    if (!imported.content || imported.warnings.length) throw new Error('EPS short test failed to import: ' + [...imported.errors, ...imported.warnings].join('; '));
+    const short = await release('EX-EPS-005', imported.title!, 'Example short test repeated after vibration and thermal vacuum, with each value compared to the baseline run. Invented values — not flight data.', imported.content);
+    const run4 = await R.startRun(db, users.tc, {
+      versionId: short.versionId,
+      unitId: epsU,
+      title: 'EPS engineering model — after vibration',
+      phase: 'post_vibe',
+      equipment: [
+        { name: 'Bench power supply (Keysight E36313A)', id: 'LAB-PSU-02', calDue: inDays(130) },
+        { name: 'Digital multimeter (Fluke 87V)', id: 'LAB-DMM-05', calDue: inDays(82) },
+      ],
+    });
+    const first = imported.content.sections[0].steps[0];
+    for (const [i, v] of ['99', '3.301', '5.016'].entries()) await val(run4.id, op, first.key, first.inputs[i].key, v);
+  }
 
   // ---- a TVAC checkout imported from plain text, waiting for review
   {

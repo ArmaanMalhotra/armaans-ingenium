@@ -127,7 +127,31 @@ export function Guide() {
             <Concept title="Limits and deviations">
               <p>
                 Numeric inputs carry min/max/nominal limits and turn green or red as you type. A failed value blocks sign-off until a <b>deviation</b> is recorded by QA or the Test
-                Conductor — what happened and a disposition (use as is, retest, rework…) — or the step is repeated. Corrections keep the old value and need a reason.
+                Conductor — what happened and why it is acceptable — or the step is repeated. Choosing rework, retest or stop test records the decision but doesn't let the step pass. Corrections keep the old value and need a reason.
+              </p>
+            </Concept>
+            <Concept title="Before and after a test">
+              <p>
+                Give a measurement a name (e.g. <code>eps.idle_current</code>) and start the first good functional test with the phase <b>Baseline</b>. Later runs on that unit show how far
+                each reading moved. A shift limit fails the step even when the value is inside its other limits. Try <b>RUN-0004</b>: idle current is up 15 % after vibration.
+              </p>
+            </Concept>
+            <Concept title="Requirements and verification">
+              <p>
+                Load your requirements under <Link to="/verification" className="text-indigo-600 underline">Verification</Link> and name their IDs in the steps that test them. Status comes
+                only from run records. Pick the flight unit to see its own evidence. <b>Partly verified</b> always says what is missing. QA closes requirements that an analysis covers.
+              </p>
+            </Concept>
+            <Concept title="Test equipment">
+              <p>
+                Keep instruments and calibration dates in <Link to="/equipment" className="text-indigo-600 underline">Equipment</Link>. An overdue one can't be used for record unless QA
+                accepts it, with a reason. Open an instrument to see every run that used it.
+              </p>
+            </Concept>
+            <Concept title="Hardware log and data package">
+              <p>
+                On a unit's page, log connector mates, torque and operating hours, with photos. Add certificates and lab reports under <b>Documents</b>. <b>Data package</b> collects all of it, with the reports, matrix and measurements, in one ZIP for a customer or
+                launch integrator.
               </p>
             </Concept>
             <Concept title="Redlines vs bluelines">
@@ -199,7 +223,8 @@ export function Guide() {
               <code>data/</code>, or <code>docker compose up</code> with a PostgreSQL server. Tablets and laptops connect with a browser.
             </p>
             <p>
-              Set <code>COOKIE_SECURE=true</code> behind HTTPS, back up the <code>data/</code> folder (automatic snapshots are kept in <code>data/backups</code>), and use{' '}
+              Set <code>COOKIE_SECURE=true</code> behind HTTPS, download a complete backup from <b>Admin</b> regularly and keep it on another machine (automatic database snapshots are kept in{' '}
+              <code>data/backups</code>, without photos), and use{' '}
               <code>BANNER_TEXT</code> for an export-control notice if your data needs one.
             </p>
           </div>

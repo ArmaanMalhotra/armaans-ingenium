@@ -31,7 +31,7 @@ export function Button({
       type="button"
       {...rest}
       disabled={rest.disabled || busy}
-      className={cx('inline-flex items-center justify-center gap-1.5 rounded-lg font-medium shadow-sm transition disabled:cursor-not-allowed', sz, BTN[variant], className)}
+      className={cx('inline-flex items-center justify-center gap-1.5 rounded-lg font-medium shadow-sm transition disabled:cursor-not-allowed pointer-coarse:min-h-11 pointer-coarse:min-w-11', sz, BTN[variant], className)}
     >
       {busy && <Spinner className="h-4 w-4" />}
       {children}
@@ -94,6 +94,7 @@ export function StatusBadge({ status, className }: { status: string | null | und
     complete: ['green', 'Complete'],
     skipped: ['gray', 'Skipped'],
     failed: ['red', 'Failed'],
+    incomplete: ['amber', 'INCOMPLETE'],
     open: ['red', 'Open'],
     investigating: ['amber', 'Investigating'],
     dispositioned: ['blue', 'Dispositioned'],
@@ -134,15 +135,18 @@ export function Field({ label, hint, error, children, className }: { label: Reac
 export const inputCls =
   'block w-full rounded-lg border-0 px-3 py-2 text-sm text-slate-900 shadow-sm ring-1 ring-inset ring-slate-300 placeholder:text-slate-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 disabled:bg-slate-50 disabled:text-slate-500';
 
+/** The default is full width; a width given by the caller replaces it (two width classes would conflict). */
+const withWidth = (className?: string) => cx(/(^|\s)w-/.test(className ?? '') ? inputCls.replace(/\bw-full\b/, '') : inputCls, className);
+
 export function Input(props: React.ComponentProps<'input'>) {
-  return <input {...props} className={cx(inputCls, props.className)} />;
+  return <input {...props} className={withWidth(props.className)} />;
 }
 export function Textarea(props: React.ComponentProps<'textarea'>) {
   return <textarea rows={3} {...props} className={cx(inputCls, props.className)} />;
 }
 export function Select({ className, children, ...props }: React.SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select {...props} className={cx(inputCls, 'pr-8', className)}>
+    <select {...props} className={cx(withWidth(className), 'pr-8')}>
       {children}
     </select>
   );
@@ -288,11 +292,17 @@ export function Avatar({ name, className }: { name: string; className?: string }
   );
 }
 
+/** Photos taken on this device, so they show before (or without) being uploaded. */
+const localFiles = new Map<string, string>();
+export function rememberLocalFile(id: string, blob: Blob) {
+  if (blob.type.startsWith('image/') && !localFiles.has(id)) localFiles.set(id, URL.createObjectURL(blob));
+}
+
 /** Image from an attachment id; works for both transports (object URL in the demo). */
 export function AttachmentImage({ id, alt, className, onClick }: { id: string; alt: string; className?: string; onClick?: () => void }) {
-  const [src, setSrc] = useState<string | null>(getTransport().kind === 'http' ? `/api/attachments/${id}` : null);
+  const [src, setSrc] = useState<string | null>(localFiles.get(id) ?? (getTransport().kind === 'http' ? `/api/attachments/${id}` : null));
   useEffect(() => {
-    if (getTransport().kind === 'http') return;
+    if (localFiles.has(id) || getTransport().kind === 'http') return;
     let url: string | null = null;
     let live = true;
     api

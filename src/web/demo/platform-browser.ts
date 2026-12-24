@@ -3,6 +3,7 @@
 import { createStore, get, set } from 'idb-keyval';
 import type { TDocumentDefinitions } from 'pdfmake/interfaces';
 import type { Db } from '../../server/db.ts';
+import { printable } from '../../server/pdf-text.ts';
 import type { Platform } from '../../server/platform.ts';
 
 const store = createStore('armaans-ingenium-files', 'blobs');
@@ -36,7 +37,7 @@ export const browserPlatform: Platform = {
     const pdfMake = await loadPdfMake();
     return new Promise<Uint8Array>((resolve, reject) => {
       try {
-        pdfMake.createPdf(def).getBuffer((buf: ArrayBuffer | Uint8Array) => resolve(new Uint8Array(buf)));
+        pdfMake.createPdf(printable(def)).getBuffer((buf: ArrayBuffer | Uint8Array) => resolve(new Uint8Array(buf)));
       } catch (e) {
         reject(e);
       }

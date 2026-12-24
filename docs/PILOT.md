@@ -15,16 +15,18 @@ A practical plan for a first team (e.g. a university CubeSat program) to try Arm
    - Operators;
    - at least one QA person who isn't the conductor;
    - an Approver (e.g. the systems engineer).
-3. Optionally, set `BANNER_TEXT` (for example "Internal — do not upload export-controlled data").
+3. Set `TIME_ZONE` to your lab's time zone (for example `America/Chicago`) if the server is not set to it. Calibration dates end at midnight there.
+4. Optionally, set `BANNER_TEXT` (for example "Internal — do not upload export-controlled data").
 
 ## Day 2: bring in one real procedure (30 min)
 1. Choose a procedure you run often, such as an EPS bench checkout, flatsat functional, deployment test or TVAC checkout.
-2. Copy it from your doc. Add `## Section` / `### Step` headings and `- Measure: … = min..max unit` lines, then use **Procedures → Import from text**.
-3. Refine it in the editor: hold points, hazardous steps, photo evidence, and who signs each step.
-4. Submit it for review. The Approver and QA sign it, and it's released as v1.
+2. Use **Procedures → Import** and open the Word or Excel file. Compare the preview with your document, limits first. If you have no procedure yet, **Use a template** gives you an outline to fill in.
+3. If you have a requirement list, load it under **Verification**, and name the IDs in the steps that test them.
+4. Refine it in the editor: hold points, hazardous steps, photo evidence, and who signs each step.
+5. Submit it for review. The Approver and QA sign it, and it's released as v1.
 
 ## Day 3: hardware (15 min)
-Under **Hardware**, add the spacecraft and the units under test with their serial numbers and parent assembly. Runs and anomalies link to them automatically.
+Under **Hardware**, add the spacecraft and the units under test with their serial numbers and parent assembly. Runs and anomalies link to them automatically. Under **Equipment**, add your meters, supplies and torque tools with their calibration dates.
 
 ## Day 4: run it for real
 - The Test Conductor starts the run against the unit and lists the test equipment with its calibration dates.
@@ -35,10 +37,15 @@ Under **Hardware**, add the spacecraft and the units under test with their seria
 - Something will be wrong in the procedure. Propose a **redline**; the Test Conductor and QA approve it on the spot.
 - If something fails, open an **anomaly** from the step.
 - Close the run and download the PDF.
+- If this was a good functional test, start it with the phase **Baseline**. Run it again after vibration or thermal vacuum and every named measurement is compared.
 
 ## Day 5: close the loop
 - The author starts v2. The redline from the run is waiting; incorporate it and resubmit.
 - Work the anomaly to a disposition. For retest/rework, start the retest from the anomaly; it can't close until the retest passes.
+
+- Add the unit's certificates or lab reports under **Documents** on its page.
+- Open the unit and press **Data package**. Would your launch integrator accept it?
+- Press **Admin → Backups → Download complete backup**, and practise the restore once (see the README).
 
 ## Optional: connect live data
 **Admin → API tokens** creates a token for a script or instrument.

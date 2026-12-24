@@ -3,6 +3,7 @@
 // Every section/step/input/sign-off has a stable `key` that survives edits and
 // new versions, so diffs, redlines and run records can follow a step over time.
 import { z } from 'zod';
+import { checkFormula } from './formula.ts';
 
 export const ROLES = ['admin', 'author', 'approver', 'conductor', 'operator', 'qa', 'viewer', 'instrument'] as const;
 export const Role = z.enum(ROLES);
@@ -27,7 +28,9 @@ export type SignoffRole = z.infer<typeof SignoffRole>;
 const key = z.string().min(1).max(64);
 const finite = z.number().finite();
 
-export const InputType = z.enum(['number', 'text', 'checkbox', 'select', 'photo']);
+export const InputType = z.enum(['number', 'text', 'checkbox', 'select', 'photo', 'calc', 'timer']);
+/** A timer's unit, in milliseconds. Its value is the server's clock between Start and Stop. */
+export const TIMER_UNITS: Record<string, number> = { s: 1000, min: 60_000, h: 3600_000 };
 export type InputType = z.infer<typeof InputType>;
 
 export const InputField = z
@@ -43,6 +46,10 @@ export const InputField = z
     options: z.array(z.string().min(1).max(100)).max(50).optional(),
     expected: z.string().max(100).optional(), // for select: the expected (passing) option
     channel: z.string().max(100).optional(), // live telemetry / instrument channel that can fill this field
+    formula: z.string().max(500).optional(), // for calc: arithmetic over this step's numbers, e.g. "{v} * {i}"
+    // Stable name for this quantity (e.g. "eps.vbat.rest"), so it can be compared across runs and procedures.
+    metric: z.string().max(100).regex(/^[\w.:/-]+$/, 'Measurement names may use letters, digits and . _ : / -').optional(),
+    maxShiftPct: finite.positive().max(1000).optional(), // fail if it moves more than this from the baseline run
   })
   .superRefine((f, ctx) => {
     if (f.min !== undefined && f.max !== undefined && f.min > f.max) {
@@ -54,6 +61,12 @@ export const InputField = z
     if (f.type === 'select' && f.expected && f.options && !f.options.includes(f.expected)) {
       ctx.addIssue({ code: 'custom', message: `"${f.label}": expected option is not in the list` });
     }
+    if (f.type === 'calc') {
+      const r = checkFormula(f.formula ?? '');
+      if ('error' in r) ctx.addIssue({ code: 'custom', message: `"${f.label}": ${f.formula ? r.error : 'a calculated field needs a formula'}` });
+    }
+    if (f.type === 'timer' && !Object.hasOwn(TIMER_UNITS, f.unit ?? '')) ctx.addIssue({ code: 'custom', message: `"${f.label}": a timer counts in s, min or h` });
+    if (f.maxShiftPct !== undefined && !f.metric) ctx.addIssue({ code: 'custom', message: `"${f.label}": a shift limit needs a measurement name to find the baseline by` });
   });
 export type InputField = z.infer<typeof InputField>;
 
@@ -70,7 +83,8 @@ export const Callout = z.object({
 });
 export type Callout = z.infer<typeof Callout>;
 
-export const Step = z.object({
+export const Step = z
+  .object({
   key,
   title: z.string().min(1).max(300),
   body: z.string().max(20000).default(''),
@@ -79,7 +93,28 @@ export const Step = z.object({
   signoffs: z.array(Signoff).min(1, 'Every step needs at least one sign-off').max(6),
   holdPoint: z.boolean().default(false),
   hazardous: z.boolean().default(false),
-});
+    /** Requirement IDs this step gives evidence for, e.g. ["SYS-001"]. */
+    verifies: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+  })
+  .superRefine((s, ctx) => {
+    // Two sign-offs with one key would both be closed by one signature.
+    const local = new Set<string>();
+    for (const k of [...s.inputs, ...s.signoffs].map((x) => x.key)) {
+      if (local.has(k)) ctx.addIssue({ code: 'custom', message: `Step "${s.title}" has duplicate field key "${k}"` });
+      local.add(k);
+    }
+    // A calculated field may use the step's numbers and calculated fields above it (so there are no loops).
+    const usable = new Set(s.inputs.filter((i) => i.type === 'number').map((i) => i.key));
+    for (const f of s.inputs) {
+      if (f.type !== 'calc') continue;
+      const r = checkFormula(f.formula ?? '');
+      if ('refs' in r) {
+        if (!r.refs.length) ctx.addIssue({ code: 'custom', message: `"${f.label}": the formula does not use any field` });
+        for (const k of r.refs) if (!usable.has(k)) ctx.addIssue({ code: 'custom', message: `"${f.label}": {${k}} is not a number field in this step` });
+      }
+      usable.add(f.key);
+    }
+  });
 export type Step = z.infer<typeof Step>;
 
 export const Section = z.object({
@@ -103,11 +138,6 @@ export const ProcedureContent = z
       dup(s.key, 'section');
       for (const st of s.steps) {
         dup(st.key, 'step');
-        const local = new Set<string>();
-        for (const i of [...st.inputs.map((x) => x.key), ...st.signoffs.map((x) => x.key)]) {
-          if (local.has(i)) ctx.addIssue({ code: 'custom', message: `Step "${st.title}" has duplicate field key "${i}"` });
-          local.add(i);
-        }
       }
     }
   });
@@ -121,8 +151,13 @@ export type RunStatus = (typeof RUN_STATUSES)[number];
 
 export const Equipment = z.object({
   name: z.string().min(1).max(200),
-  id: z.string().max(100).default(''),
-  calDue: z.string().max(40).default(''),
+  id: z.string().trim().max(100).default(''),
+  calDue: z.string().trim().max(40).default(''),
+  /** Set when picked from the equipment list; the other fields are then filled in by the server. */
+  equipmentId: z.string().max(100).optional(),
+  /** QA's reason for allowing an instrument whose calibration is expired or unknown. */
+  calOverride: z.string().trim().max(500).optional(),
+  calOverrideBy: z.string().max(200).optional(),
 });
 export type Equipment = z.infer<typeof Equipment>;
 
