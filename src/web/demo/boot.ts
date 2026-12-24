@@ -2,6 +2,7 @@
 // this browser tab. Requests go straight to app.fetch(); live updates come from the
 // in-process hub; data persists in IndexedDB on this device.
 import { setTransport, type Transport } from '../api.ts';
+import { demoState, markSetupFinished, markSetupStarted } from './demo-state.ts';
 
 const DB_NAME = 'idb://armaans-ingenium-demo';
 const TOKEN_KEY = 'aig-demo-session';
@@ -48,15 +49,29 @@ export async function bootDemo(progress: (msg: string) => void): Promise<boolean
   let db;
   try {
     db = await openPglite(DB_NAME);
+    if ((await demoState(db)) === 'partial') {
+      // An earlier first visit was cut short, so accounts or runs are missing. Start again.
+      progress('The last setup did not finish. Starting it again…');
+      await db.close();
+      await wipeStorage();
+      db = await openPglite(DB_NAME);
+    }
   } catch (e) {
     console.error(e);
     progress('Could not start the in-browser database. Try a current Chrome, Edge, Firefox or Safari (private windows may block storage).');
     return false;
   }
-  const [{ n }] = await db.query<{ n: number }>('SELECT count(*)::int AS n FROM users');
-  if (n === 0) {
+  if ((await demoState(db)) !== 'ready') {
     progress('Creating example procedures, hardware and runs (first visit only, ~20 s)…');
-    await seedDemo(db, { quiet: true, progress: (m) => progress(m) });
+    try {
+      await markSetupStarted(db);
+      await seedDemo(db, { quiet: true, progress: (m) => progress(m) });
+      await markSetupFinished(db);
+    } catch (e) {
+      console.error(e);
+      progress('Setting up the example data failed. Reload this page to try again.');
+      return false;
+    }
   }
   startSimulator();
   const app = createApp(db);
@@ -95,12 +110,9 @@ export async function bootDemo(progress: (msg: string) => void): Promise<boolean
   return true;
 }
 
-export async function resetDemo() {
+/** Deletes everything the demo stored on this device. Close the database first. */
+async function wipeStorage() {
   localStorage.removeItem(TOKEN_KEY);
-  const w = window as any;
-  try {
-    await w.__ingenium?.db?.close();
-  } catch {}
   const { clearBlobs } = await import('./platform-browser.ts');
   await clearBlobs();
   const names = (await indexedDB.databases?.())?.map((d) => d.name ?? '').filter((n) => n.includes('armaans-ingenium-demo')) ?? ['/pglite/armaans-ingenium-demo'];
@@ -110,6 +122,14 @@ export async function resetDemo() {
       req.onsuccess = req.onerror = req.onblocked = () => resolve();
     });
   }
+}
+
+export async function resetDemo() {
+  const w = window as any;
+  try {
+    await w.__ingenium?.db?.close();
+  } catch {}
+  await wipeStorage();
   lockRelease?.();
   location.reload();
 }

@@ -137,6 +137,22 @@ export function Login() {
                 </button>
               ))}
             </div>
+            {config.browserDemo && (
+              <p className="mt-3 text-xs text-slate-500">
+                Can't sign in?{' '}
+                <button
+                  type="button"
+                  className="font-medium text-indigo-700 underline"
+                  onClick={async () => {
+                    if (!confirm('Start the demo again with fresh example data? Anything you added in this browser will be deleted.')) return;
+                    const { resetDemo } = await import('../demo/boot.ts');
+                    await resetDemo();
+                  }}
+                >
+                  Reset the demo
+                </button>
+              </p>
+            )}
           </div>
         )}
       </div>

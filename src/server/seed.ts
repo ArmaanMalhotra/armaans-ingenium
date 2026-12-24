@@ -41,13 +41,16 @@ export async function seedDemo(db: Db, opts: { quiet?: boolean; progress?: (msg:
   }
   const users: Record<string, User> = {};
   const pw = hashPassword(DEMO_PASSWORD);
-  for (const u of DEMO_USERS) {
-    const id = uuid();
-    await db.query('INSERT INTO users (id, name, email, password_hash, roles) VALUES ($1,$2,$3,$4,$5)', [id, u.name, u.email, pw, JSON.stringify(u.roles)]);
-    const [row] = await db.query('SELECT * FROM users WHERE id = $1', [id]);
-    users[u.key] = rowToUser(row);
-  }
-  await db.tx((q) => audit(q, null, 'demo.seeded', 'system', 'demo', { users: DEMO_USERS.length }));
+  // All accounts or none: a half-made list would leave people unable to sign in.
+  await db.tx(async (q) => {
+    for (const u of DEMO_USERS) {
+      const id = uuid();
+      await q.query('INSERT INTO users (id, name, email, password_hash, roles) VALUES ($1,$2,$3,$4,$5)', [id, u.name, u.email, pw, JSON.stringify(u.roles)]);
+      const [row] = await q.query('SELECT * FROM users WHERE id = $1', [id]);
+      users[u.key] = rowToUser(row);
+    }
+    await audit(q, null, 'demo.seeded', 'system', 'demo', { users: DEMO_USERS.length });
+  });
 
   // ---- procedures, written by Priya, approved by Marcus (Approver) + Quinn (QA)
   const release = async (number: string, title: string, description: string, content: any) => {
