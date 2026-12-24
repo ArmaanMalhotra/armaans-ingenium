@@ -31,7 +31,7 @@ function Shell({ children }: { children: React.ReactNode }) {
           <span className="text-lg font-semibold text-white">{config.appName}</span>
         </div>
         <div className="relative space-y-5">
-          <h1 className="text-3xl font-semibold leading-tight text-white">Procedures your whole I&amp;T team can run together — and a record you can trust.</h1>
+          <h1 className="text-3xl font-semibold leading-tight text-white">From test procedure to signed hardware record.</h1>
           <ul className="space-y-2 text-sm">
             {[
               'Write procedures with limits, photos, hold points and sign-off roles',
@@ -50,7 +50,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         </div>
         <div className="relative text-xs text-slate-500">Open source (Apache-2.0). Inspired by JPL's Open Ingenium.</div>
       </div>
-      <div className="flex flex-1 items-center justify-center p-6">{children}</div>
+      <div className="flex min-w-0 flex-1 items-center justify-center p-5">{children}</div>
     </div>
   );
 }
@@ -79,6 +79,19 @@ export function Login() {
   return (
     <Shell>
       <div className="w-full max-w-md">
+        {config.browserDemo ? (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-5">
+            <h2 className="text-xl font-semibold text-slate-900">Run a satellite bench test</h2>
+            <p className="my-3 text-sm leading-6 text-slate-700">
+              Open the Flatsat comms run and capture a simulated reading. Sample data stays in this browser.
+            </p>
+            <Button type="button" variant="primary" className="w-full" disabled={!!busy}
+              onClick={() => login('operator@example.org', DEMO_PASSWORD)}>
+              {busy === 'operator@example.org' ? 'Opening…' : 'Try as operator →'}
+            </Button>
+            <ErrorText error={error} />
+          </div>
+        ) : (<>
         <h2 className="text-2xl font-semibold text-slate-900">Sign in</h2>
         <p className="mt-1 text-sm text-slate-500">Use your own account — signatures in the record are tied to it.</p>
         <form
@@ -99,6 +112,7 @@ export function Login() {
             Sign in
           </Button>
         </form>
+        </>)}
         {config.demoAccounts && (
           <div className="mt-8">
             <div className="mb-2 flex items-center justify-between">
